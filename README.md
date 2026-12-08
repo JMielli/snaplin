@@ -72,7 +72,7 @@ sudo apt install -y \
 ## Instalação Rápida
 
 ```bash
-git clone https://github.com/SEU-USUARIO/snaplin.git
+git clone https://github.com/JMielli/snaplin.git
 cd snaplin
 ./install.sh
 ```
