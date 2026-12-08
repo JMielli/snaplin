@@ -1,0 +1,291 @@
+/* SnapLin Visual Identity & Adaptive Light/Dark Theme Styles */
+
+.snaplin-brand-title {
+    font-weight: 800;
+    font-size: 16px;
+    letter-spacing: 0.3px;
+}
+
+.snaplin-session-badge {
+    background: alpha(@window_fg_color, 0.08);
+    color: @window_fg_color;
+    border: 1px solid alpha(@borders, 0.75);
+    border-radius: 999px;
+    padding: 2px 9px;
+    min-height: 0;
+    font-size: 10px;
+    font-weight: 700;
+}
+
+.capture-sidebar-card {
+    background: alpha(@card_bg_color, 0.72);
+    border: 1px solid alpha(@borders, 0.65);
+    border-radius: 12px;
+    padding: 10px;
+}
+
+.capture-options-card {
+    background: alpha(@card_bg_color, 0.72);
+    border: 1px solid alpha(@borders, 0.65);
+    border-radius: 12px;
+    padding: 14px 16px;
+}
+
+.capture-mode-btn {
+    padding: 8px 12px;
+    border-radius: 8px;
+    font-weight: 600;
+}
+
+.capture-mode-btn:checked {
+    background: linear-gradient(135deg, rgba(240, 68, 56, 0.16), rgba(6, 182, 212, 0.16));
+    border: 1px solid rgba(6, 182, 212, 0.65);
+}
+
+.capture-profile-btn {
+    padding: 6px 10px;
+    border-radius: 7px;
+}
+
+.capture-profile-btn-active {
+    background: linear-gradient(135deg, rgba(2, 132, 199, 0.20), rgba(6, 182, 212, 0.20));
+    border: 1px solid rgba(6, 182, 212, 0.55);
+    font-weight: 700;
+}
+
+headerbar button.capture-editor-btn,
+button.capture-editor-btn {
+    background: linear-gradient(135deg, #0284c7, #0891b2);
+    color: #ffffff;
+    font-weight: 700;
+    border-radius: 8px;
+    padding: 6px 14px;
+    border: 1px solid rgba(34, 211, 238, 0.42);
+    box-shadow: none;
+}
+
+headerbar button.capture-editor-btn:hover,
+button.capture-editor-btn:hover {
+    background: linear-gradient(135deg, #0ea5e9, #06b6d4);
+    border: 1px solid rgba(34, 211, 238, 0.72);
+    color: #ffffff;
+}
+
+headerbar button.capture-editor-btn:active,
+button.capture-editor-btn:active {
+    background: linear-gradient(135deg, #0369a1, #0e7490);
+    color: #ffffff;
+}
+
+.overlay-cursor-popover {
+    padding: 4px;
+}
+
+.settings-brand-card {
+    background: alpha(@card_bg_color, 0.85);
+    border: 1px solid alpha(@borders, 0.75);
+    border-radius: 12px;
+    padding: 12px 16px;
+}
+
+.shortcut-keycap {
+    font-family: monospace;
+    font-size: 12px;
+    font-weight: 700;
+    background: @card_bg_color;
+    border: 1px solid alpha(@borders, 0.9);
+    border-radius: 6px;
+    padding: 4px 10px;
+}
+
+.capture-primary-btn {
+    background: linear-gradient(135deg, #f04438, #ff6b2c);
+    color: #ffffff;
+    font-weight: 700;
+    font-size: 15px;
+    padding: 12px 22px;
+    border-radius: 10px;
+    border: none;
+}
+
+.capture-primary-btn:hover {
+    background: linear-gradient(135deg, #ff5733, #ff8a00);
+}
+
+.tool-btn {
+    padding: 5px 10px;
+    border-radius: 6px;
+}
+
+.tool-btn-active {
+    background: alpha(@accent_bg_color, 0.28);
+    border: 1px solid @accent_bg_color;
+}
+
+.recent-tray {
+    background: alpha(@window_bg_color, 0.94);
+    padding: 6px 8px;
+}
+
+.recent-thumb-btn {
+    padding: 4px;
+    border-radius: 6px;
+}
+
+.tray-delete-btn {
+    min-width: 22px;
+    min-height: 22px;
+    padding: 0;
+    border-radius: 11px;
+    background: rgba(20, 20, 24, 0.85);
+    color: #ffffff;
+    font-size: 11px;
+    font-weight: 700;
+}
+
+.tray-delete-btn:hover {
+    background: #e01b24;
+    color: #ffffff;
+}
+
+.video-stage {
+    background: #0d0e11;
+    border-radius: 6px;
+}
+
+paned > separator {
+    min-width: 6px;
+    min-height: 6px;
+    background: alpha(@borders, 0.7);
+}
+
+paned > separator:hover {
+    background: @accent_bg_color;
+}
+
+.swatch-btn {
+    min-width: 28px;
+    min-height: 28px;
+    padding: 0;
+    border-radius: 14px;
+    border: 2px solid alpha(@borders, 0.9);
+}
+
+.swatch-red { background: #e01b24; }
+.swatch-blue { background: #1c71d8; }
+.swatch-green { background: #2ec27e; }
+.swatch-yellow { background: #f5c211; }
+.swatch-orange { background: #ff7800; }
+.swatch-purple { background: #9141ac; }
+.swatch-white { background: #ffffff; }
+.swatch-black { background: #1a1a1a; }
+
+.recording-hud {
+    background: rgba(15, 23, 42, 0.94);
+    color: #ffffff;
+    border: 1px solid rgba(6, 182, 212, 0.55);
+    border-radius: 10px;
+    padding: 8px 14px;
+}
+
+.rec-dot {
+    color: #f04438;
+    font-weight: 800;
+}
+
+.countdown-card {
+    background: rgba(15, 23, 42, 0.95);
+    color: #ffffff;
+    border-radius: 14px;
+    border: 2px solid #f04438;
+    padding: 16px 26px;
+}
+
+.countdown-num {
+    font-size: 56px;
+    font-weight: 800;
+    color: #22d3ee;
+}
+
+/* SnapLin Splash / Loading & Visual Installer */
+
+.snaplin-splash-card {
+    background: linear-gradient(155deg, #0f172a 0%, #1e293b 100%);
+    color: #f8fafc;
+    border-radius: 16px;
+    border: 2px solid #06b6d4;
+    padding: 24px 28px;
+}
+
+.snaplin-splash-title {
+    font-size: 22px;
+    font-weight: 800;
+    letter-spacing: 0.5px;
+    color: #ffffff;
+}
+
+.snaplin-splash-tagline {
+    font-size: 12px;
+    color: #94a3b8;
+}
+
+.snaplin-splash-status {
+    font-size: 12px;
+    font-weight: 600;
+    color: #22d3ee;
+}
+
+.snaplin-progress trough {
+    min-height: 10px;
+    border-radius: 999px;
+    background: rgba(148, 163, 184, 0.22);
+}
+
+.snaplin-progress progress {
+    min-height: 10px;
+    border-radius: 999px;
+    background: linear-gradient(90deg, #f04438 0%, #ff8a00 50%, #22d3ee 100%);
+}
+
+/* Library Grouping & List View */
+
+.library-group-header {
+    margin-top: 6px;
+    margin-bottom: 2px;
+}
+
+.library-group-count {
+    background: alpha(@accent_bg_color, 0.16);
+    color: @window_fg_color;
+    border: 1px solid alpha(@accent_bg_color, 0.30);
+    border-radius: 999px;
+    padding: 1px 8px;
+    font-size: 11px;
+    font-weight: 700;
+}
+
+.library-list-row {
+    padding: 6px 10px;
+    border-radius: 10px;
+}
+
+/* Exports & Compression Tab */
+
+headerbar button.export-tab-running,
+button.export-tab-running {
+    background: linear-gradient(135deg, rgba(240, 68, 56, 0.18), rgba(6, 182, 212, 0.22));
+    border: 1px solid rgba(6, 182, 212, 0.55);
+}
+
+.exports-job-card {
+    background: alpha(@card_bg_color, 0.78);
+    border: 1px solid alpha(@borders, 0.65);
+    border-radius: 12px;
+    padding: 12px 14px;
+}
+
+.exports-job-card-running {
+    border: 1px solid rgba(6, 182, 212, 0.55);
+}
+
+

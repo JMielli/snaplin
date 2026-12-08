@@ -1,0 +1,25 @@
+[Desktop Entry]
+Type=Application
+Version=1.0
+Name=SnapLin
+GenericName=Screen Capture & Editor
+GenericName[pt_BR]=Captura de Tela e Editor
+Comment=Capture screenshots, scrolling pages, and MP4 videos on Linux with SnapLin
+Comment[pt_BR]=Capture imagens, páginas longas e vídeos MP4 no Linux com o SnapLin
+Exec=@EXEC@
+Icon=io.github.snaplin.SnapLin
+Terminal=false
+Categories=Graphics;Utility;2DGraphics;
+Keywords=screenshot;capture;screen;recorder;video;editor;snaplin;captura;
+StartupNotify=true
+Actions=CaptureRegion;OpenEditor;
+
+[Desktop Action CaptureRegion]
+Name=Capture Region
+Name[pt_BR]=Capturar Região
+Exec=@EXEC@ --capture-action image_region
+
+[Desktop Action OpenEditor]
+Name=Open Editor
+Name[pt_BR]=Abrir Editor
+Exec=@EXEC@ --editor

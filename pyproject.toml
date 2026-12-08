@@ -1,0 +1,19 @@
+[build-system]
+requires = ["setuptools>=61"]
+build-backend = "setuptools.build_meta"
+
+[project]
+name = "snaplin"
+version = "0.1.0"
+description = "SnapLin — Linux screen capture, vector annotation editor, library, and video recorder."
+requires-python = ">=3.10"
+dependencies = []
+
+[project.scripts]
+snaplin = "snaplin.main:main"
+
+[tool.setuptools.packages.find]
+include = ["snaplin*"]
+
+[tool.setuptools.package-data]
+snaplin = ["assets/**/*", "ui/*.css"]

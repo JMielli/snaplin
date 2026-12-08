@@ -1,0 +1,35 @@
+<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 64 64" width="64" height="64">
+  <defs>
+    <linearGradient id="mBg" x1="0%" y1="0%" x2="100%" y2="100%">
+      <stop offset="0%" stop-color="#0F172A"/>
+      <stop offset="100%" stop-color="#1E293B"/>
+    </linearGradient>
+    <linearGradient id="mSnap" x1="0%" y1="0%" x2="100%" y2="100%">
+      <stop offset="0%" stop-color="#F04438"/>
+      <stop offset="100%" stop-color="#FF8A00"/>
+    </linearGradient>
+    <linearGradient id="mLens" x1="0%" y1="0%" x2="100%" y2="100%">
+      <stop offset="0%" stop-color="#06B6D4"/>
+      <stop offset="100%" stop-color="#22D3EE"/>
+    </linearGradient>
+  </defs>
+  <rect x="3" y="3" width="58" height="58" rx="14" ry="14" fill="url(#mBg)" stroke="#334155" stroke-width="1.8"/>
+  <g fill="none" stroke="url(#mSnap)" stroke-width="4.5" stroke-linecap="round" stroke-linejoin="round">
+    <path d="M 12.5 23 L 12.5 13.5 Q 12.5 12.5 13.5 12.5 L 23 12.5"/>
+    <path d="M 41 12.5 L 50.5 12.5 Q 51.5 12.5 51.5 13.5 L 51.5 23"/>
+    <path d="M 12.5 41 L 12.5 50.5 Q 12.5 51.5 13.5 51.5 L 23 51.5"/>
+    <path d="M 41 51.5 L 50.5 51.5 Q 51.5 51.5 51.5 50.5 L 51.5 41"/>
+  </g>
+  <circle cx="32" cy="32" r="15" fill="#0B1324" stroke="url(#mLens)" stroke-width="2.5"/>
+  <g stroke="#22D3EE" stroke-opacity="0.48" stroke-width="1.2" stroke-linecap="round">
+    <line x1="32" y1="19" x2="38.5" y2="27.5"/>
+    <line x1="43.2" y1="25.5" x2="36.5" y2="34.5"/>
+    <line x1="43.2" y1="38.5" x2="32" y2="37.5"/>
+    <line x1="32" y1="45" x2="25.5" y2="36.5"/>
+    <line x1="20.8" y1="38.5" x2="27.5" y2="29.5"/>
+    <line x1="20.8" y1="25.5" x2="32" y2="26.5"/>
+  </g>
+  <circle cx="32" cy="32" r="5.5" fill="#0F172A" stroke="url(#mLens)" stroke-width="1.5"/>
+  <circle cx="32" cy="32" r="2.5" fill="url(#mSnap)"/>
+  <ellipse cx="26.5" cy="25" rx="3.2" ry="1.6" transform="rotate(-32 26.5 25)" fill="#FFFFFF" fill-opacity="0.34"/>
+</svg>

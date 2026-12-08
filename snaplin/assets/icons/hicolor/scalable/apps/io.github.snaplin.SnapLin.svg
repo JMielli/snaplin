@@ -1,0 +1,56 @@
+<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 128 128" width="128" height="128">
+  <defs>
+    <linearGradient id="bgGrad" x1="0%" y1="0%" x2="100%" y2="100%">
+      <stop offset="0%" stop-color="#0F172A"/>
+      <stop offset="100%" stop-color="#1E293B"/>
+    </linearGradient>
+    <linearGradient id="rimGrad" x1="0%" y1="0%" x2="100%" y2="100%">
+      <stop offset="0%" stop-color="#334155" stop-opacity="0.9"/>
+      <stop offset="100%" stop-color="#0F172A" stop-opacity="0.95"/>
+    </linearGradient>
+    <linearGradient id="snapGrad" x1="0%" y1="0%" x2="100%" y2="100%">
+      <stop offset="0%" stop-color="#F04438"/>
+      <stop offset="100%" stop-color="#FF8A00"/>
+    </linearGradient>
+    <linearGradient id="lensGrad" x1="0%" y1="0%" x2="100%" y2="100%">
+      <stop offset="0%" stop-color="#06B6D4"/>
+      <stop offset="100%" stop-color="#22D3EE"/>
+    </linearGradient>
+    <radialGradient id="lensInner" cx="42%" cy="38%" r="60%">
+      <stop offset="0%" stop-color="#164E63"/>
+      <stop offset="55%" stop-color="#0B1324"/>
+      <stop offset="100%" stop-color="#050811"/>
+    </radialGradient>
+  </defs>
+
+  <!-- Rounded squircle base -->
+  <rect x="6" y="6" width="116" height="116" rx="28" ry="28" fill="url(#bgGrad)" stroke="url(#rimGrad)" stroke-width="3"/>
+
+  <!-- 4 Crisp Viewfinder / Crop Brackets (Coral -> Amber) -->
+  <g fill="none" stroke="url(#snapGrad)" stroke-width="8.5" stroke-linecap="round" stroke-linejoin="round">
+    <path d="M 25 46 L 25 27 Q 25 25 27 25 L 46 25"/>
+    <path d="M 82 25 L 101 25 Q 103 25 103 27 L 103 46"/>
+    <path d="M 25 82 L 25 101 Q 25 103 27 103 L 46 103"/>
+    <path d="M 82 103 L 101 103 Q 103 103 103 101 L 103 82"/>
+  </g>
+
+  <!-- Outer Lens Housing -->
+  <circle cx="64" cy="64" r="30" fill="url(#lensInner)" stroke="url(#lensGrad)" stroke-width="4.5"/>
+
+  <!-- 6 Stylized Geometric Shutter Blades -->
+  <g stroke="#22D3EE" stroke-opacity="0.48" stroke-width="2" stroke-linecap="round">
+    <line x1="64" y1="38" x2="77" y2="55"/>
+    <line x1="86.5" y1="51" x2="73" y2="69"/>
+    <line x1="86.5" y1="77" x2="64" y2="75"/>
+    <line x1="64" y1="90" x2="51" y2="73"/>
+    <line x1="41.5" y1="77" x2="55" y2="59"/>
+    <line x1="41.5" y1="51" x2="64" y2="53"/>
+  </g>
+
+  <!-- Center Lens Ring & Spark Dot -->
+  <circle cx="64" cy="64" r="11" fill="#0F172A" stroke="url(#lensGrad)" stroke-width="2.5"/>
+  <circle cx="64" cy="64" r="4.8" fill="url(#snapGrad)"/>
+
+  <!-- Glossy Lens Highlight -->
+  <ellipse cx="53" cy="50" rx="6.5" ry="3.2" transform="rotate(-32 53 50)" fill="#FFFFFF" fill-opacity="0.32"/>
+</svg>
