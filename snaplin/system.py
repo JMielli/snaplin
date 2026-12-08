@@ -6,6 +6,7 @@ import os
 import re
 import shutil
 import sys
+import tempfile
 from pathlib import Path
 from typing import Optional
 
@@ -52,12 +53,32 @@ def save_image_to_captures_dir(directory: Path, title: str, png_bytes: bytes) ->
     """Atomically write PNG image bytes into the user's configured captures folder."""
     target_dir = ensure_captures_dir(directory)
     target = unique_capture_filepath(target_dir, title, ".png")
-    tmp = target.with_name(target.name + ".tmp")
-    with tmp.open("wb") as f:
-        f.write(png_bytes)
-        f.flush()
-        os.fsync(f.fileno())
-    os.replace(tmp, target)
+    with tempfile.NamedTemporaryFile(
+        mode="wb",
+        dir=target_dir,
+        prefix=f".{target.stem}.",
+        suffix=".tmp",
+        delete=False,
+    ) as tf:
+        tmp = Path(tf.name)
+        try:
+            tf.write(png_bytes)
+            tf.flush()
+            os.fsync(tf.fileno())
+        except Exception:
+            try:
+                tmp.unlink(missing_ok=True)
+            except OSError:
+                pass
+            raise
+    try:
+        os.replace(tmp, target)
+    except Exception:
+        try:
+            tmp.unlink(missing_ok=True)
+        except OSError:
+            pass
+        raise
     return target
 
 
@@ -66,9 +87,23 @@ def save_video_to_captures_dir(directory: Path, title: str, src_video: Path) -> 
     target_dir = ensure_captures_dir(directory)
     ext = src_video.suffix or ".mp4"
     target = unique_capture_filepath(target_dir, title, ext)
-    tmp = target.with_name(target.name + ".tmp")
-    shutil.copy2(src_video, tmp)
-    os.replace(tmp, target)
+    with tempfile.NamedTemporaryFile(
+        dir=target_dir,
+        prefix=f".{target.stem}.",
+        suffix=".tmp",
+        delete=False,
+    ) as tf:
+        tmp = Path(tf.name)
+    try:
+        shutil.copy2(src_video, tmp)
+        os.chmod(tmp, 0o600)
+        os.replace(tmp, target)
+    except Exception:
+        try:
+            tmp.unlink(missing_ok=True)
+        except OSError:
+            pass
+        raise
     return target
 
 
@@ -81,15 +116,49 @@ def get_autostart_desktop_path(config_home: Optional[Path] = None) -> Path:
     return xdg_autostart_dir(config_home) / f"{APP_ID}.desktop"
 
 
-def resolve_exec_command() -> str:
-    """Resolve the best executable command for SnapLin desktop/autostart entries."""
-    which = shutil.which("snaplin")
-    if which:
-        return which
+_DESKTOP_EXEC_RESERVED = set(' \t\n"\'\\><~|&;$*?()`#')
+
+
+def escape_desktop_exec_arg(arg: str) -> str:
+    """Escape a single argument for a Freedesktop .desktop Exec= value."""
+    if any(ch in arg for ch in ("\r", "\n", "\x00")):
+        raise ValueError("Desktop Exec argument cannot contain control characters.")
+    esc_pct = arg.replace("%", "%%")
+    if not esc_pct or any(ch in _DESKTOP_EXEC_RESERVED for ch in esc_pct):
+        inner = (
+            esc_pct.replace("\\", "\\\\")
+            .replace('"', '\\"')
+            .replace("`", "\\`")
+            .replace("$", "\\$")
+        )
+        # Desktop Entry key-file string encoding escapes backslashes once more
+        return f'"{inner}"'.replace("\\", "\\\\")
+    return esc_pct
+
+
+def format_desktop_exec_line(argv: list[str]) -> str:
+    if not argv:
+        raise ValueError("Desktop Exec argv cannot be empty.")
+    return " ".join(escape_desktop_exec_arg(part) for part in argv)
+
+
+def resolve_exec_argv() -> list[str]:
+    """Resolve the best executable argv for SnapLin desktop/autostart entries."""
+    local_bin = Path.home() / ".local" / "bin" / "snaplin"
+    if local_bin.exists() and os.access(local_bin, os.X_OK):
+        return [str(local_bin)]
     repo_bin = Path(__file__).resolve().parent.parent / "bin" / "snaplin"
     if repo_bin.exists():
-        return str(repo_bin)
-    return f"{sys.executable} -m snaplin.main"
+        return [str(repo_bin)]
+    which = shutil.which("snaplin")
+    if which:
+        return [which]
+    return [sys.executable, "-m", "snaplin.main"]
+
+
+def resolve_exec_command() -> str:
+    """Resolve the best executable command for SnapLin desktop/autostart entries."""
+    return format_desktop_exec_line(resolve_exec_argv())
 
 
 def set_autostart_enabled(
@@ -105,7 +174,10 @@ def set_autostart_enabled(
         return desktop_path
 
     desktop_path.parent.mkdir(parents=True, exist_ok=True)
-    cmd = exec_cmd or resolve_exec_command()
+    if exec_cmd:
+        exec_line = format_desktop_exec_line([exec_cmd, "--background"])
+    else:
+        exec_line = format_desktop_exec_line(resolve_exec_argv() + ["--background"])
     content = (
         "[Desktop Entry]\n"
         "Type=Application\n"
@@ -113,15 +185,40 @@ def set_autostart_enabled(
         f"Name={APP_NAME}\n"
         "Comment=SnapLin Screen Capture & Editor\n"
         "Comment[pt_BR]=SnapLin Captura de Tela e Editor\n"
-        f"Exec={cmd} --background\n"
+        f"Exec={exec_line}\n"
         f"Icon={APP_ID}\n"
         "Terminal=false\n"
         "Categories=Graphics;Utility;\n"
         "X-GNOME-Autostart-enabled=true\n"
     )
-    tmp = desktop_path.with_name(desktop_path.name + ".tmp")
-    tmp.write_text(content, encoding="utf-8")
-    os.replace(tmp, desktop_path)
+    with tempfile.NamedTemporaryFile(
+        mode="w",
+        encoding="utf-8",
+        dir=desktop_path.parent,
+        prefix=f".{desktop_path.name}.",
+        suffix=".tmp",
+        delete=False,
+    ) as tf:
+        tmp = Path(tf.name)
+        try:
+            tf.write(content)
+            tf.flush()
+            os.fsync(tf.fileno())
+        except Exception:
+            try:
+                tmp.unlink(missing_ok=True)
+            except OSError:
+                pass
+            raise
+    try:
+        os.chmod(tmp, 0o644)
+        os.replace(tmp, desktop_path)
+    except Exception:
+        try:
+            tmp.unlink(missing_ok=True)
+        except OSError:
+            pass
+        raise
     return desktop_path
 
 

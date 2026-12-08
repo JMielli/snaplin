@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import json
 import os
+import tempfile
 from dataclasses import asdict, dataclass, field
 from pathlib import Path
 from typing import Any, Optional
@@ -332,12 +333,43 @@ class AppConfig:
 
     def save(self, path: Path | None = None) -> None:
         target = path or (xdg_config_dir() / "config.json")
-        target.parent.mkdir(parents=True, exist_ok=True)
+        target.parent.mkdir(mode=0o700, parents=True, exist_ok=True)
+        if path is None:
+            try:
+                os.chmod(target.parent, 0o700)
+            except OSError:
+                pass
         self.global_hotkey = self.shortcuts.get("all_in_one", self.global_hotkey)
         payload = asdict(self)
-        tmp = target.with_suffix(".json.tmp")
-        tmp.write_text(json.dumps(payload, indent=2, ensure_ascii=False), encoding="utf-8")
-        os.replace(tmp, target)
+        data = json.dumps(payload, indent=2, ensure_ascii=False)
+        with tempfile.NamedTemporaryFile(
+            mode="w",
+            encoding="utf-8",
+            dir=target.parent,
+            prefix=f".{target.name}.",
+            suffix=".tmp",
+            delete=False,
+        ) as tf:
+            tmp = Path(tf.name)
+            try:
+                tf.write(data)
+                tf.flush()
+                os.fsync(tf.fileno())
+            except Exception:
+                try:
+                    tmp.unlink(missing_ok=True)
+                except OSError:
+                    pass
+                raise
+        try:
+            os.chmod(tmp, 0o600)
+            os.replace(tmp, target)
+        except Exception:
+            try:
+                tmp.unlink(missing_ok=True)
+            except OSError:
+                pass
+            raise
 
     @classmethod
     def load(cls, path: Path | None = None) -> "AppConfig":

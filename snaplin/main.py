@@ -4,6 +4,8 @@ from __future__ import annotations
 
 import argparse
 import ctypes
+import os
+import shutil
 import sys
 import tempfile
 import threading
@@ -94,6 +96,7 @@ class SnapLinApplication(Adw.Application):
         self._splash_win: Optional[SplashWindow] = None
         self._splash_completed: bool = False
         self._active_recorder: Optional[ScreenVideoRecorder] = None
+        self._active_rec_tmpdir: Optional[Path] = None
         self._active_pw_session: Optional[dict] = None
         self._saved_capture_pos: Optional[tuple[int, int]] = None
         self._capture_win_was_visible: bool = False
@@ -592,10 +595,14 @@ class SnapLinApplication(Adw.Application):
                         cursor_mode=2 if req.include_cursor else 1,
                         restore_token=self._config.screencast_restore_token,
                     )
-                    if sess.get("restore_token"):
-                        self._config.screencast_restore_token = sess["restore_token"]
-                        self._config.save()
                     self._active_pw_session = sess
+                    try:
+                        if sess.get("restore_token"):
+                            self._config.screencast_restore_token = sess["restore_token"]
+                            self._config.save()
+                    except Exception:
+                        self._close_active_pw_session()
+                        raise
                     GLib.idle_add(
                         self._run_after_delay,
                         req.delay_seconds,
@@ -627,13 +634,27 @@ class SnapLinApplication(Adw.Application):
 
         threading.Thread(target=worker, daemon=True).start()
 
+    def _cleanup_recording_tmpdir(self, tmpdir: Optional[Path] = None) -> None:
+        target = tmpdir if tmpdir is not None else self._active_rec_tmpdir
+        if target is not None and target == self._active_rec_tmpdir:
+            self._active_rec_tmpdir = None
+        if target is not None:
+            shutil.rmtree(target, ignore_errors=True)
+
+    def _close_active_pw_session(self) -> None:
+        sess = self._active_pw_session
+        self._active_pw_session = None
+        if sess and self._backend and hasattr(self._backend, "close_screencast_session"):
+            try:
+                self._backend.close_screencast_session(
+                    sess["session_handle"],
+                    sess.get("pw_fd"),
+                )
+            except Exception:
+                pass
+
     def _cancel_wayland_video_session(self) -> None:
-        if self._active_pw_session and self._backend and hasattr(self._backend, "close_screencast_session"):
-            self._backend.close_screencast_session(
-                self._active_pw_session["session_handle"],
-                self._active_pw_session.get("pw_fd"),
-            )
-            self._active_pw_session = None
+        self._close_active_pw_session()
         self._restore_windows(open_editor=False)
 
     def _run_x11_scrolling(self, rect: Rect, req: CaptureRequest) -> None:
@@ -648,7 +669,12 @@ class SnapLinApplication(Adw.Application):
         threading.Thread(target=worker, daemon=True).start()
 
     def _start_video_recording(self, rect: Optional[Rect], req: CaptureRequest) -> bool:
-        tmp_mp4 = Path(tempfile.gettempdir()) / f"snaplin_rec_{int(GLib.get_real_time())}.mp4"
+        rec_tmpdir = Path(tempfile.mkdtemp(prefix="snaplin_rec_"))
+        try:
+            os.chmod(rec_tmpdir, 0o700)
+        except OSError:
+            pass
+        tmp_mp4 = rec_tmpdir / "recording.mp4"
         pw = self._active_pw_session or {}
         spec = RecordingSpec(
             output_path=tmp_mp4,
@@ -663,8 +689,11 @@ class SnapLinApplication(Adw.Application):
         try:
             recorder = ScreenVideoRecorder(spec)
             recorder.start()
+            self._active_rec_tmpdir = rec_tmpdir
             self._active_recorder = recorder
         except Exception as exc:
+            shutil.rmtree(rec_tmpdir, ignore_errors=True)
+            self._close_active_pw_session()
             self._on_capture_error(tr("toast_rec_start_error", error=exc))
             return False
 
@@ -678,8 +707,11 @@ class SnapLinApplication(Adw.Application):
 
     def _stop_video_recording(self) -> None:
         rec_obj = self._active_recorder
+        rec_tmpdir = self._active_rec_tmpdir
         self._active_recorder = None
+        self._active_rec_tmpdir = None
         if rec_obj is None:
+            self._cleanup_recording_tmpdir(rec_tmpdir)
             return
 
         def worker() -> None:
@@ -696,6 +728,7 @@ class SnapLinApplication(Adw.Application):
                     preview_frame,
                     rec_obj.audio_fallback_reason,
                     None,
+                    rec_tmpdir,
                 )
             except Exception as exc:
                 GLib.idle_add(
@@ -704,6 +737,7 @@ class SnapLinApplication(Adw.Application):
                     None,
                     rec_obj.audio_fallback_reason,
                     str(exc),
+                    rec_tmpdir,
                 )
 
         threading.Thread(target=worker, daemon=True, name="snaplin-stop-rec").start()
@@ -714,22 +748,15 @@ class SnapLinApplication(Adw.Application):
         preview_frame: Optional[CaptureFrame],
         audio_fallback_reason: Optional[str],
         error_msg: Optional[str],
+        rec_tmpdir: Optional[Path] = None,
     ) -> bool:
-        if self._active_pw_session and self._backend and hasattr(self._backend, "close_screencast_session"):
-            try:
-                self._backend.close_screencast_session(
-                    self._active_pw_session["session_handle"],
-                    self._active_pw_session.get("pw_fd"),
-                )
-            except Exception:
-                pass
-            self._active_pw_session = None
-
-        if error_msg or mp4_path is None:
-            self._on_capture_error(tr("toast_rec_finish_error", error=error_msg or "unknown"))
-            return False
+        self._close_active_pw_session()
 
         try:
+            if error_msg or mp4_path is None:
+                self._on_capture_error(tr("toast_rec_finish_error", error=error_msg or "unknown"))
+                return False
+
             record = self._store.insert_video(mp4_path, preview_frame=preview_frame)
             saved_path = save_video_to_captures_dir(
                 self._config.resolved_captures_dir(), record.title, mp4_path
@@ -743,10 +770,13 @@ class SnapLinApplication(Adw.Application):
         except Exception as exc:
             self._on_capture_error(tr("toast_rec_finish_error", error=exc))
         finally:
-            try:
-                mp4_path.unlink(missing_ok=True)
-            except Exception:
-                pass
+            if rec_tmpdir is not None:
+                self._cleanup_recording_tmpdir(rec_tmpdir)
+            elif mp4_path is not None:
+                try:
+                    mp4_path.unlink(missing_ok=True)
+                except OSError:
+                    pass
         return False
 
     def _deliver_captured_frame(self, frame: CaptureFrame, req: CaptureRequest) -> bool:
@@ -794,6 +824,8 @@ class SnapLinApplication(Adw.Application):
                 rec_obj.stop(timeout_sec=2.0)
             except Exception:
                 pass
+        self._cleanup_recording_tmpdir()
+        self._close_active_pw_session()
         if self._capture_win is not None:
             self._capture_win.save_preferences()
         if self._hotkey:

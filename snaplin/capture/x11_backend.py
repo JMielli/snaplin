@@ -14,6 +14,7 @@ from snaplin.models.frame import CaptureFrame, Rect
 ZPIXMAP = 2
 ALL_PLANES = 0xFFFFFFFF
 ANY_PROPERTY_TYPE = 0
+XA_WINDOW = 33
 
 
 class XWindowAttributes(Structure):
@@ -206,10 +207,11 @@ class X11CaptureBackend:
                 dpy, win, atom, 0, 1024, 0, ANY_PROPERTY_TYPE,
                 byref(actual_type), byref(actual_fmt), byref(nitems), byref(bytes_after), byref(prop)
             )
-            if rc == 0 and prop.value and nitems.value > 0:
+            if rc == 0 and prop.value:
                 try:
-                    data = ctypes.string_at(prop.value, nitems.value)
-                    return data.decode("utf-8", "replace")
+                    if actual_fmt.value == 8 and nitems.value > 0:
+                        data = ctypes.string_at(prop.value, nitems.value)
+                        return data.decode("utf-8", "replace")
                 finally:
                     self._x11.XFree(prop)
         return ""
@@ -227,12 +229,14 @@ class X11CaptureBackend:
             bytes_after = c_ulong(0)
             prop = c_void_p(0)
             rc = self._x11.XGetWindowProperty(
-                dpy, root, atom, 0, 4096, 0, ANY_PROPERTY_TYPE,
+                dpy, root, atom, 0, 4096, 0, XA_WINDOW,
                 byref(actual_type), byref(actual_fmt), byref(nitems), byref(bytes_after), byref(prop)
             )
-            if rc != 0 or not prop.value or nitems.value == 0:
+            if rc != 0 or not prop.value:
                 return []
             try:
+                if actual_fmt.value != 32 or nitems.value == 0:
+                    return []
                 win_ids = list(ctypes.cast(prop.value, POINTER(c_ulong))[: nitems.value])
             finally:
                 self._x11.XFree(prop)
@@ -264,7 +268,7 @@ class X11CaptureBackend:
         try:
             cur = cur_ptr.contents
             cw, ch = int(cur.width), int(cur.height)
-            if cw <= 0 or ch <= 0:
+            if cw <= 0 or ch <= 0 or cw > 4096 or ch > 4096 or not cur.pixels:
                 return
             cx = int(cur.x) - int(cur.xhot) - origin_x
             cy = int(cur.y) - int(cur.yhot) - origin_y
@@ -312,8 +316,17 @@ class X11CaptureBackend:
             try:
                 ximg = ximg_ptr.contents
                 bpl = int(ximg.bytes_per_line)
-                raw = ctypes.string_at(ximg.data, bpl * clamped.height)
                 bpp = int(ximg.bits_per_pixel)
+                if bpp not in (24, 32):
+                    raise RuntimeError(f"Unsupported X11 bits_per_pixel: {bpp}")
+                if (
+                    not ximg.data
+                    or bpl <= 0
+                    or int(ximg.height) < clamped.height
+                    or bpl < clamped.width * (bpp // 8)
+                ):
+                    raise RuntimeError("XGetImage returned invalid image buffer.")
+                raw = ctypes.string_at(ximg.data, bpl * clamped.height)
                 if bpp == 32:
                     pil_rgb = Image.frombuffer(
                         "RGB", (clamped.width, clamped.height), raw, "raw", "BGRX", bpl, 1

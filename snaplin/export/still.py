@@ -3,8 +3,10 @@
 from __future__ import annotations
 
 import io
+import os
 import shutil
 import subprocess
+import tempfile
 from pathlib import Path
 from PIL import Image
 
@@ -41,9 +43,32 @@ def save_still(frame: CaptureFrame, scene: Scene, target_path: Path, fmt: str | 
     resolved_fmt = fmt or target_path.suffix.lstrip(".") or "png"
     data = encode_still(frame, scene, resolved_fmt)
     target_path.parent.mkdir(parents=True, exist_ok=True)
-    tmp = target_path.with_suffix(target_path.suffix + ".tmp")
-    tmp.write_bytes(data)
-    tmp.replace(target_path)
+    with tempfile.NamedTemporaryFile(
+        mode="wb",
+        dir=target_path.parent,
+        prefix=f".{target_path.stem}.",
+        suffix=".tmp",
+        delete=False,
+    ) as tf:
+        tmp = Path(tf.name)
+        try:
+            tf.write(data)
+            tf.flush()
+            os.fsync(tf.fileno())
+        except Exception:
+            try:
+                tmp.unlink(missing_ok=True)
+            except OSError:
+                pass
+            raise
+    try:
+        os.replace(tmp, target_path)
+    except Exception:
+        try:
+            tmp.unlink(missing_ok=True)
+        except OSError:
+            pass
+        raise
     return target_path
 
 

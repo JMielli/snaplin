@@ -7,6 +7,7 @@ import os
 import re
 import shutil
 import sqlite3
+import tempfile
 import time
 from dataclasses import dataclass
 from datetime import date, datetime
@@ -64,12 +65,33 @@ def _pil_to_png_bytes(img: Image.Image) -> bytes:
 
 def _atomic_write_bytes(target: Path, data: bytes) -> None:
     target.parent.mkdir(parents=True, exist_ok=True)
-    tmp = target.with_name(target.name + ".tmp")
-    with tmp.open("wb") as f:
-        f.write(data)
-        f.flush()
-        os.fsync(f.fileno())
-    os.replace(tmp, target)
+    with tempfile.NamedTemporaryFile(
+        mode="wb",
+        dir=target.parent,
+        prefix=f".{target.name}.",
+        suffix=".tmp",
+        delete=False,
+    ) as tf:
+        tmp = Path(tf.name)
+        try:
+            tf.write(data)
+            tf.flush()
+            os.fsync(tf.fileno())
+        except Exception:
+            try:
+                tmp.unlink(missing_ok=True)
+            except OSError:
+                pass
+            raise
+    try:
+        os.chmod(tmp, 0o600)
+        os.replace(tmp, target)
+    except Exception:
+        try:
+            tmp.unlink(missing_ok=True)
+        except OSError:
+            pass
+        raise
 
 
 def _make_preview_png(img: Image.Image, max_side: int = 320) -> bytes:
@@ -95,13 +117,26 @@ class LibraryStore:
 
     def __init__(self, root: Optional[Path] = None) -> None:
         self.root = (root or xdg_data_dir()).resolve()
-        self.root.mkdir(parents=True, exist_ok=True)
+        self.root.mkdir(mode=0o700, parents=True, exist_ok=True)
+        try:
+            os.chmod(self.root, 0o700)
+        except OSError:
+            pass
         self.captures_root = self.root / "captures"
-        self.captures_root.mkdir(parents=True, exist_ok=True)
+        self.captures_root.mkdir(mode=0o700, parents=True, exist_ok=True)
+        try:
+            os.chmod(self.captures_root, 0o700)
+        except OSError:
+            pass
         self.db_path = self.root / "library.sqlite"
         self._conn = sqlite3.connect(str(self.db_path))
         self._conn.row_factory = sqlite3.Row
         self._init_schema()
+        try:
+            if self.db_path.exists():
+                os.chmod(self.db_path, 0o600)
+        except OSError:
+            pass
         self._recover_incomplete_rows()
 
     def close(self) -> None:
@@ -241,7 +276,8 @@ class LibraryStore:
             raise StoreError(f"Capture directory already exists for new id {cid}: {cdir}")
 
         try:
-            cdir.mkdir(parents=False, exist_ok=False)
+            cdir.mkdir(mode=0o700, parents=False, exist_ok=False)
+            os.chmod(cdir, 0o700)
             _atomic_write_bytes(self.source_path(cid), frame.to_png_bytes())
             proj_bytes = json.dumps(final_scene.to_dict(), indent=2, ensure_ascii=False).encode("utf-8")
             _atomic_write_bytes(self.project_path(cid), proj_bytes)
@@ -289,8 +325,13 @@ class LibraryStore:
 
         cdir = self.capture_dir(cid)
         try:
-            cdir.mkdir(parents=False, exist_ok=False)
+            cdir.mkdir(mode=0o700, parents=False, exist_ok=False)
+            os.chmod(cdir, 0o700)
             shutil.copy2(video_file, cdir / vname)
+            try:
+                os.chmod(cdir / vname, 0o600)
+            except OSError:
+                pass
             if preview_frame is not None:
                 _atomic_write_bytes(self.source_path(cid), preview_frame.to_png_bytes())
                 _atomic_write_bytes(self.preview_path(cid), _make_preview_png(preview_frame.to_pil()))

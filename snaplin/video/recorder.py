@@ -99,13 +99,16 @@ def build_gst_pipeline_description(spec: RecordingSpec, *, include_audio: Option
     """
     venc = select_video_encoder()
     fps = max(5, min(60, int(spec.fps)))
-    out_str = str(spec.output_path).replace('"', '\\"')
     want_audio = spec.record_mic if include_audio is None else include_audio
 
     if spec.backend == "wayland":
         if spec.pipewire_fd is None or spec.pipewire_node_id is None:
             raise ValueError("Wayland recording requires pipewire_fd and pipewire_node_id.")
-        vsrc = f"pipewiresrc name=vsrc fd={spec.pipewire_fd} path={spec.pipewire_node_id} do-timestamp=true"
+        pw_fd = int(spec.pipewire_fd)
+        pw_node = int(spec.pipewire_node_id)
+        if pw_fd < 0 or pw_node < 0:
+            raise ValueError("Wayland pipewire_fd and pipewire_node_id must be non-negative integers.")
+        vsrc = f"pipewiresrc name=vsrc fd={pw_fd} path={pw_node} do-timestamp=true"
         video_branch = (
             f"{vsrc} ! videorate ! video/x-raw,framerate={fps}/1 ! "
             f"videoconvert ! video/x-raw,format=I420 ! queue ! {venc} ! queue ! mux."
@@ -134,7 +137,7 @@ def build_gst_pipeline_description(spec: RecordingSpec, *, include_audio: Option
                 f"audio/x-raw,rate=44100,channels=2 ! queue ! {aenc} ! queue ! mux."
             )
 
-    return f'mp4mux name=mux ! filesink location="{out_str}" {video_branch}{audio_branch}'
+    return f"mp4mux name=mux ! filesink name=fsink {video_branch}{audio_branch}"
 
 
 def _drain_bus_error(bus) -> Optional[str]:
@@ -167,6 +170,9 @@ class _InProcessRecorder:
         disable_unstable_vaapi_plugins()
         self.output_path.unlink(missing_ok=True)
         pipeline = Gst.parse_launch(desc)
+        fsink = pipeline.get_by_name("fsink")
+        if fsink is not None:
+            fsink.set_property("location", str(self.output_path))
         bus = pipeline.get_bus()
         ret = pipeline.set_state(Gst.State.PLAYING)
         if ret == Gst.StateChangeReturn.FAILURE:
@@ -257,6 +263,10 @@ class _InProcessRecorder:
 
 def _run_worker_main() -> int:
     """Run an isolated GStreamer recording subprocess controlled over JSON stdin/stdout."""
+    try:
+        os.umask(0o077)
+    except OSError:
+        pass
     proto_fd = os.dup(1)
     os.dup2(2, 1)
     proto_out = os.fdopen(proto_fd, "w", encoding="utf-8", buffering=1)
@@ -538,22 +548,32 @@ def remux_mp4_faststart(mp4_path: Path) -> Path:
     except Exception:
         has_audio = True
 
-    tmp_out = mp4_path.with_name(f"{mp4_path.stem}.faststart.mp4")
+    resolved_in = mp4_path.resolve()
+    with tempfile.NamedTemporaryFile(
+        dir=mp4_path.parent,
+        prefix=f".{mp4_path.stem}.",
+        suffix=".faststart.mp4",
+        delete=False,
+    ) as tf:
+        tmp_out = Path(tf.name)
+    resolved_tmp = tmp_out.resolve()
     if has_audio:
         cmd = [
             "ffmpeg", "-y",
-            "-i", str(mp4_path),
+            "-protocol_whitelist", "file",
+            "-i", str(resolved_in),
             "-map", "0:v:0",
             "-map", "0:a:0?",
             "-c", "copy",
             "-movflags", "+faststart",
             "-avoid_negative_ts", "make_zero",
-            str(tmp_out),
+            str(resolved_tmp),
         ]
     else:
         cmd = [
             "ffmpeg", "-y",
-            "-i", str(mp4_path),
+            "-protocol_whitelist", "file",
+            "-i", str(resolved_in),
             "-f", "lavfi", "-i", "anullsrc=channel_layout=stereo:sample_rate=44100",
             "-map", "0:v:0",
             "-map", "1:a:0",
@@ -566,7 +586,7 @@ def remux_mp4_faststart(mp4_path: Path) -> Path:
             "-shortest",
             "-movflags", "+faststart",
             "-avoid_negative_ts", "make_zero",
-            str(tmp_out),
+            str(resolved_tmp),
         ]
     try:
         subprocess.run(cmd, check=True, capture_output=True, timeout=30)
@@ -575,7 +595,10 @@ def remux_mp4_faststart(mp4_path: Path) -> Path:
     except Exception:
         pass
     finally:
-        tmp_out.unlink(missing_ok=True)
+        try:
+            tmp_out.unlink(missing_ok=True)
+        except OSError:
+            pass
     return mp4_path
 
 
@@ -730,7 +753,9 @@ def compress_video(input_mp4: Path, output_mp4: Path, preset_id: str) -> tuple[P
         vf = "scale=trunc(iw/2)*2:trunc(ih/2)*2"
         h264_level = "4.0" if (info.width <= 1920 and info.height <= 1080) else "4.1"
 
-    cmd = ["ffmpeg", "-y", "-i", str(input_mp4)]
+    resolved_in = input_mp4.resolve()
+    resolved_out = output_mp4.resolve()
+    cmd = ["ffmpeg", "-y", "-protocol_whitelist", "file", "-i", str(resolved_in)]
     use_src_audio = info.has_audio and akbps > 0
     if not use_src_audio:
         cmd += ["-f", "lavfi", "-i", "anullsrc=channel_layout=stereo:sample_rate=44100"]
@@ -756,7 +781,7 @@ def compress_video(input_mp4: Path, output_mp4: Path, preset_id: str) -> tuple[P
         cmd += ["-c:a", "aac", "-profile:a", "aac_low", "-ar", "44100", "-ac", "2", "-b:a", f"{akbps}k"]
     else:
         cmd += ["-c:a", "aac", "-profile:a", "aac_low", "-ar", "44100", "-ac", "2", "-b:a", "32k", "-shortest"]
-    cmd += ["-movflags", "+faststart", str(output_mp4)]
+    cmd += ["-movflags", "+faststart", str(resolved_out)]
     subprocess.run(cmd, check=True, capture_output=True)
     return (output_mp4, orig_bytes, output_mp4.stat().st_size)
 
@@ -767,13 +792,15 @@ def probe_video_info(input_mp4: Path) -> VideoInfo:
         return VideoInfo(duration_sec=0.0, width=0, height=0, has_audio=False)
     import json
 
+    resolved = input_mp4.resolve()
     cmd = [
         "ffprobe",
         "-v", "error",
+        "-protocol_whitelist", "file",
         "-show_format",
         "-show_streams",
         "-of", "json",
-        str(input_mp4),
+        "-i", str(resolved),
     ]
     proc = subprocess.run(cmd, check=True, capture_output=True, text=True)
     data = json.loads(proc.stdout or "{}")
@@ -800,11 +827,14 @@ def trim_video(input_mp4: Path, output_mp4: Path, start_sec: float, end_sec: flo
     output_mp4.parent.mkdir(parents=True, exist_ok=True)
     info = probe_video_info(input_mp4)
     h264_level = "4.0" if (info.width <= 1920 and info.height <= 1080) else "4.1"
+    resolved_in = input_mp4.resolve()
+    resolved_out = output_mp4.resolve()
     cmd = [
         "ffmpeg", "-y",
         "-ss", f"{max(0.0, start_sec):.3f}",
         "-to", f"{end_sec:.3f}",
-        "-i", str(input_mp4),
+        "-protocol_whitelist", "file",
+        "-i", str(resolved_in),
     ]
     if not info.has_audio:
         cmd += ["-f", "lavfi", "-i", "anullsrc=channel_layout=stereo:sample_rate=44100"]
@@ -825,7 +855,7 @@ def trim_video(input_mp4: Path, output_mp4: Path, start_sec: float, end_sec: flo
         cmd += ["-c:a", "aac", "-profile:a", "aac_low", "-ar", "44100", "-ac", "2"]
     else:
         cmd += ["-c:a", "aac", "-profile:a", "aac_low", "-ar", "44100", "-ac", "2", "-b:a", "32k", "-shortest"]
-    cmd += ["-movflags", "+faststart", str(output_mp4)]
+    cmd += ["-movflags", "+faststart", str(resolved_out)]
     subprocess.run(cmd, check=True, capture_output=True)
     return output_mp4
 
@@ -850,6 +880,8 @@ def cut_video_segment(input_mp4: Path, output_mp4: Path, cut_start: float, cut_e
         return trim_video(input_mp4, output_mp4, 0.0, cs)
 
     output_mp4.parent.mkdir(parents=True, exist_ok=True)
+    resolved_in = input_mp4.resolve()
+    resolved_out = output_mp4.resolve()
     h264_level = "4.0" if (info.width <= 1920 and info.height <= 1080) else "4.1"
     if info.has_audio:
         fc = (
@@ -860,7 +892,7 @@ def cut_video_segment(input_mp4: Path, output_mp4: Path, cut_start: float, cut_e
             f"[v0][a0][v1][a1]concat=n=2:v=1:a=1[outv][outa]"
         )
         cmd = [
-            "ffmpeg", "-y", "-i", str(input_mp4),
+            "ffmpeg", "-y", "-protocol_whitelist", "file", "-i", str(resolved_in),
             "-filter_complex", fc,
             "-map", "[outv]", "-map", "[outa]",
             "-c:v", "libx264",
@@ -877,7 +909,7 @@ def cut_video_segment(input_mp4: Path, output_mp4: Path, cut_start: float, cut_e
             "-ar", "44100",
             "-ac", "2",
             "-movflags", "+faststart",
-            str(output_mp4),
+            str(resolved_out),
         ]
     else:
         fc = (
@@ -886,7 +918,7 @@ def cut_video_segment(input_mp4: Path, output_mp4: Path, cut_start: float, cut_e
             f"[v0][v1]concat=n=2:v=1:a=0[outv]"
         )
         cmd = [
-            "ffmpeg", "-y", "-i", str(input_mp4),
+            "ffmpeg", "-y", "-protocol_whitelist", "file", "-i", str(resolved_in),
             "-f", "lavfi", "-i", "anullsrc=channel_layout=stereo:sample_rate=44100",
             "-filter_complex", fc,
             "-map", "[outv]", "-map", "1:a:0",
@@ -906,7 +938,7 @@ def cut_video_segment(input_mp4: Path, output_mp4: Path, cut_start: float, cut_e
             "-b:a", "32k",
             "-shortest",
             "-movflags", "+faststart",
-            str(output_mp4),
+            str(resolved_out),
         ]
     subprocess.run(cmd, check=True, capture_output=True)
     return output_mp4
@@ -922,9 +954,10 @@ def extract_video_frame(input_mp4: Path, timestamp_sec: float = 0.2) -> CaptureF
         cmd = [
             "ffmpeg", "-y",
             "-ss", f"{max(0.0, timestamp_sec):.3f}",
-            "-i", str(input_mp4),
+            "-protocol_whitelist", "file",
+            "-i", str(input_mp4.resolve()),
             "-frames:v", "1",
-            str(tmp_png),
+            str(tmp_png.resolve()),
         ]
         subprocess.run(cmd, check=True, capture_output=True)
         return CaptureFrame.from_png_bytes(tmp_png.read_bytes(), source_kind="video-frame")
@@ -954,7 +987,13 @@ def export_video_to_gif(
         f"fps={max(2, min(30, fps))},scale={max(160, width)}:-1:flags=lanczos,"
         "split[s0][s1];[s0]palettegen=stats_mode=diff[p];[s1][p]paletteuse=dither=bayer"
     )
-    cmd += ["-i", str(input_mp4), "-vf", vf, "-loop", "0", str(output_gif)]
+    cmd += [
+        "-protocol_whitelist", "file",
+        "-i", str(input_mp4.resolve()),
+        "-vf", vf,
+        "-loop", "0",
+        str(output_gif.resolve()),
+    ]
     subprocess.run(cmd, check=True, capture_output=True)
     return output_gif
 

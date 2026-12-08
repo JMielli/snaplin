@@ -8,6 +8,7 @@ import shutil
 import stat
 import subprocess
 import sys
+import tempfile
 import threading
 import time
 from pathlib import Path
@@ -20,6 +21,7 @@ if str(_REPO_DEFAULT) not in sys.path:
 
 from snaplin import APP_ID  # noqa: E402
 from snaplin.i18n import set_language, tr  # noqa: E402
+from snaplin.system import escape_desktop_exec_arg  # noqa: E402
 
 INSTALL_STEP_KEYS: tuple[str, ...] = (
     "inst_step_dirs",
@@ -135,10 +137,37 @@ def perform_install_step(
     elif step_index == 3:
         apps_dir.mkdir(parents=True, exist_ok=True)
         tpl = (repo / "data" / f"{APP_ID}.desktop.in").read_text(encoding="utf-8")
-        exec_path = str(bin_dir / "snaplin")
-        rendered = tpl.replace("@EXEC@", exec_path)
+        exec_token = escape_desktop_exec_arg(str(bin_dir / "snaplin"))
+        rendered = tpl.replace("@EXEC@", exec_token)
         dst_desktop = apps_dir / f"{APP_ID}.desktop"
-        dst_desktop.write_text(rendered, encoding="utf-8")
+        with tempfile.NamedTemporaryFile(
+            mode="w",
+            encoding="utf-8",
+            dir=apps_dir,
+            prefix=f".{APP_ID}.",
+            suffix=".tmp",
+            delete=False,
+        ) as tf:
+            tmp = Path(tf.name)
+            try:
+                tf.write(rendered)
+                tf.flush()
+                os.fsync(tf.fileno())
+            except Exception:
+                try:
+                    tmp.unlink(missing_ok=True)
+                except OSError:
+                    pass
+                raise
+        try:
+            os.chmod(tmp, 0o644)
+            os.replace(tmp, dst_desktop)
+        except Exception:
+            try:
+                tmp.unlink(missing_ok=True)
+            except OSError:
+                pass
+            raise
         paths["desktop_file"] = dst_desktop
     elif step_index == 4:
         hicolor_dir = home / ".local" / "share" / "icons" / "hicolor"
