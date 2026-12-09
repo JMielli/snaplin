@@ -136,6 +136,8 @@ class Annotation:
     zoom_factor: float = 2.0
     asset_id: str = ""
     scale: float = 1.0
+    start_sec: Optional[float] = None
+    end_sec: Optional[float] = None
 
     VALID_KINDS = frozenset(
         {"arrow", "line", "shape", "callout", "text", "highlight", "blur", "pen", "step", "stamp", "magnify"}
@@ -147,6 +149,20 @@ class Annotation:
         if self.fill is not None:
             self.fill = validate_hex_rgba(self.fill)
         self.text_color = validate_hex_rgba(self.text_color)
+        if self.start_sec is not None:
+            self.start_sec = max(0.0, float(self.start_sec))
+        if self.end_sec is not None:
+            self.end_sec = max(0.0, float(self.end_sec))
+        if self.start_sec is not None and self.end_sec is not None:
+            self.end_sec = max(self.start_sec, self.end_sec)
+
+    def is_visible_at(self, t: float) -> bool:
+        """Return True if this annotation should be visible at timestamp t (seconds)."""
+        if self.start_sec is not None and t < self.start_sec - 1e-3:
+            return False
+        if self.end_sec is not None and t > self.end_sec + 1e-3:
+            return False
+        return True
 
     def bounding_box(self) -> tuple[float, float, float, float]:
         """Return (min_x, min_y, max_x, max_y) in source image coordinates."""
@@ -208,7 +224,7 @@ class Annotation:
         return Annotation.from_dict(self.to_dict())
 
     def to_dict(self) -> dict[str, Any]:
-        return {
+        out: dict[str, Any] = {
             "id": int(self.id),
             "kind": self.kind,
             "x": float(self.x),
@@ -232,6 +248,11 @@ class Annotation:
             "asset_id": self.asset_id,
             "scale": float(self.scale),
         }
+        if self.start_sec is not None:
+            out["start_sec"] = float(self.start_sec)
+        if self.end_sec is not None:
+            out["end_sec"] = float(self.end_sec)
+        return out
 
     @classmethod
     def from_dict(cls, data: dict[str, Any]) -> "Annotation":
@@ -290,6 +311,17 @@ class Scene:
     def hit_test(self, px: float, py: float, tolerance: float = 8.0) -> Optional[int]:
         """Return topmost annotation id at (px, py), or None."""
         for ann in reversed(self.annotations):
+            if ann.hit_test(px, py, tolerance=tolerance):
+                return ann.id
+        return None
+
+    def visible_annotations_at(self, t: float) -> list[Annotation]:
+        """Return annotations visible at timestamp t (seconds) in drawing order."""
+        return [ann for ann in self.annotations if ann.is_visible_at(t)]
+
+    def hit_test_at(self, px: float, py: float, t: float, tolerance: float = 8.0) -> Optional[int]:
+        """Return topmost annotation id visible at timestamp t at (px, py), or None."""
+        for ann in reversed(self.visible_annotations_at(t)):
             if ann.hit_test(px, py, tolerance=tolerance):
                 return ann.id
         return None

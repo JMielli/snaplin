@@ -12,9 +12,12 @@ import threading
 from collections import deque
 from dataclasses import dataclass
 from pathlib import Path
-from typing import Optional
+from typing import TYPE_CHECKING, Optional
 
 from snaplin.models.frame import CaptureFrame, Rect
+
+if TYPE_CHECKING:
+    from snaplin.models.scene import Scene
 
 
 def disable_unstable_vaapi_plugins() -> None:
@@ -87,7 +90,12 @@ def select_audio_encoder() -> Optional[str]:
     return None
 
 
-def build_gst_pipeline_description(spec: RecordingSpec, *, include_audio: Optional[bool] = None) -> str:
+def build_gst_pipeline_description(
+    spec: RecordingSpec,
+    *,
+    include_audio: Optional[bool] = None,
+    mic_muted: bool = False,
+) -> str:
     """Build a reliable GStreamer launch pipeline string for X11 or Wayland PipeWire recording.
 
     Design details avoiding 0-byte MP4 files:
@@ -132,8 +140,12 @@ def build_gst_pipeline_description(spec: RecordingSpec, *, include_audio: Option
     if want_audio and probe_gstreamer_element("pulsesrc"):
         aenc = select_audio_encoder()
         if aenc:
+            vol_stage = ""
+            if probe_gstreamer_element("volume"):
+                mute_val = "true" if mic_muted else "false"
+                vol_stage = f"volume name=micvol mute={mute_val} ! "
             audio_branch = (
-                f" pulsesrc name=asrc do-timestamp=true ! audioconvert ! audioresample ! "
+                f" pulsesrc name=asrc do-timestamp=true ! {vol_stage}audioconvert ! audioresample ! "
                 f"audio/x-raw,rate=44100,channels=2 ! queue ! {aenc} ! queue ! mux."
             )
 
@@ -207,6 +219,15 @@ class _InProcessRecorder:
 
             self._pipeline.set_state(Gst.State.PLAYING)
             self._state = "recording"
+
+    def set_mic_muted(self, muted: bool) -> bool:
+        if self._pipeline is None:
+            return False
+        el = self._pipeline.get_by_name("micvol")
+        if el is None:
+            return False
+        el.set_property("mute", bool(muted))
+        return True
 
     def stop(self, timeout_sec: float = 8.0) -> Path:
         if self._pipeline is None:
@@ -334,6 +355,10 @@ def _run_worker_main() -> int:
                 if rec is not None:
                     rec.resume()
                 send_reply({"ok": True})
+            elif cmd == "set_mic_muted":
+                muted = bool(req.get("muted", False))
+                applied = rec.set_mic_muted(muted) if rec is not None else False
+                send_reply({"ok": True, "muted": muted, "applied": applied})
             elif cmd == "stop":
                 timeout_sec = float(req.get("timeout_sec", 8.0))
                 if rec is None:
@@ -371,6 +396,8 @@ class ScreenVideoRecorder:
         self._state = "idle"  # idle | recording | paused | stopped
         self.audio_fallback_reason: Optional[str] = None
         self.last_pipeline_desc: str = ""
+        self.has_audio_track: bool = False
+        self.mic_muted: bool = not bool(spec.record_mic)
 
     @property
     def state(self) -> str:
@@ -437,10 +464,16 @@ class ScreenVideoRecorder:
         if self._custom_pipeline_desc is not None:
             descs = [self._custom_pipeline_desc]
         else:
-            desc = build_gst_pipeline_description(self.spec, include_audio=self.spec.record_mic)
+            # Always try including the mic branch (started muted if record_mic=False) so the HUD can unmute live.
+            desc = build_gst_pipeline_description(
+                self.spec,
+                include_audio=True,
+                mic_muted=not bool(self.spec.record_mic),
+            )
             descs = [desc]
-            if self.spec.record_mic:
-                descs.append(build_gst_pipeline_description(self.spec, include_audio=False))
+            no_audio_desc = build_gst_pipeline_description(self.spec, include_audio=False)
+            if no_audio_desc != desc:
+                descs.append(no_audio_desc)
 
         env = os.environ.copy()
         pkg_root = str(Path(__file__).resolve().parents[2])
@@ -477,8 +510,15 @@ class ScreenVideoRecorder:
             )
             if not resp.get("ok"):
                 raise RuntimeError(resp.get("error") or "Falha ao iniciar gravação GStreamer.")
-            self.audio_fallback_reason = resp.get("fallback_reason")
+            used_fb = bool(resp.get("used_fallback"))
             self.last_pipeline_desc = str(resp.get("pipeline_desc") or descs[0])
+            self.has_audio_track = (not used_fb) and (
+                "pulsesrc" in self.last_pipeline_desc or "audiotestsrc" in self.last_pipeline_desc
+            )
+            self.mic_muted = (not bool(self.spec.record_mic)) or (not self.has_audio_track)
+            self.audio_fallback_reason = (
+                resp.get("fallback_reason") if (used_fb and self.spec.record_mic) else None
+            )
             self._state = "recording"
         except Exception:
             self._cleanup_worker()
@@ -496,6 +536,15 @@ class ScreenVideoRecorder:
             resp = self._send_cmd({"cmd": "resume"})
             if resp.get("ok"):
                 self._state = "recording"
+
+    def set_mic_muted(self, muted: bool) -> bool:
+        if self._proc is None or self._state not in ("recording", "paused") or not self.has_audio_track:
+            return False
+        resp = self._send_cmd({"cmd": "set_mic_muted", "muted": bool(muted)})
+        applied = bool(resp.get("ok") and resp.get("applied", True))
+        if applied:
+            self.mic_muted = bool(muted)
+        return applied
 
     def stop(self, timeout_sec: float = 8.0) -> Path:
         if self._proc is None:
@@ -965,6 +1014,206 @@ def extract_video_frame(input_mp4: Path, timestamp_sec: float = 0.2) -> CaptureF
         tmp_png.unlink(missing_ok=True)
 
 
+def _annotation_enable_expr(start_s: Optional[float], end_s: Optional[float]) -> str:
+    if start_s is None and end_s is None:
+        return ""
+    s = max(0.0, float(start_s or 0.0))
+    if end_s is None:
+        return f":enable='gte(t,{s:.3f})'"
+    e = max(s, float(end_s))
+    return f":enable='between(t,{s:.3f},{e:.3f})'"
+
+
+def _build_scale_vf_and_level(info: VideoInfo, preset: CompressionPreset) -> tuple[str, str]:
+    if preset.max_height == 720:
+        return (
+            r"scale=min(1280\,iw):min(720\,ih):force_original_aspect_ratio=decrease,"
+            "scale=trunc(iw/2)*2:trunc(ih/2)*2",
+            "3.1",
+        )
+    if preset.max_height == 1080:
+        return (
+            r"scale=min(1920\,iw):min(1080\,ih):force_original_aspect_ratio=decrease,"
+            "scale=trunc(iw/2)*2:trunc(ih/2)*2",
+            "4.0",
+        )
+    return (
+        "scale=trunc(iw/2)*2:trunc(ih/2)*2",
+        "4.0" if (info.width <= 1920 and info.height <= 1080) else "4.1",
+    )
+
+
+def render_annotated_video(
+    input_mp4: Path,
+    output_mp4: Path,
+    scene: "Scene",
+    *,
+    preset_id: str = "original",
+    start_sec: Optional[float] = None,
+    end_sec: Optional[float] = None,
+) -> tuple[Path, int, int]:
+    """Burn temporal vector annotations into output_mp4 (with optional trim and compression preset)."""
+    if not scene.annotations and start_sec is None and end_sec is None:
+        return compress_video(input_mp4, output_mp4, preset_id)
+    if not shutil.which("ffmpeg"):
+        raise RuntimeError("ffmpeg é necessário para renderizar anotações no vídeo.")
+
+    from snaplin.editor.renderer import render_annotations_overlay_to_pil
+
+    preset = get_compression_preset(preset_id)
+    orig_bytes = input_mp4.stat().st_size
+    info = probe_video_info(input_mp4)
+    vid_w = max(2, info.width - (info.width % 2)) if info.width > 0 else 1280
+    vid_h = max(2, info.height - (info.height % 2)) if info.height > 0 else 720
+    trim_off = max(0.0, float(start_sec)) if start_sec is not None else 0.0
+    trim_dur = (max(0.05, float(end_sec) - trim_off) if end_sec is not None else None)
+
+    vf_scale, h264_level = _build_scale_vf_and_level(info, preset)
+    vkbps, akbps = _compute_target_bitrates(orig_bytes, info, preset)
+    if preset.id != "original" and vkbps <= 0:
+        vkbps = max(400, preset.min_video_kbps or 800)
+
+    resolved_in = input_mp4.resolve()
+    output_mp4.parent.mkdir(parents=True, exist_ok=True)
+    resolved_out = output_mp4.resolve()
+
+    # Partition annotations into dynamic blur regions vs static-per-interval PNG overlays
+    blur_anns = []
+    overlay_groups: dict[tuple[Optional[float], Optional[float]], list] = {}
+    for ann in scene.annotations:
+        s = ann.start_sec
+        e = ann.end_sec
+        if start_sec is not None and e is not None and e < trim_off:
+            continue
+        if end_sec is not None and s is not None and s > float(end_sec):
+            continue
+        adj_s = max(0.0, s - trim_off) if s is not None else None
+        adj_e = max(0.0, e - trim_off) if e is not None else None
+        if trim_dur is not None and adj_e is not None:
+            adj_e = min(trim_dur, adj_e)
+        if adj_s is not None and adj_e is not None and adj_e < adj_s:
+            continue
+
+        if ann.kind == "blur" and ann.variant in ("pixelate", "smooth"):
+            blur_anns.append((ann, adj_s, adj_e))
+        else:
+            key = (
+                None if adj_s is None else round(adj_s, 3),
+                None if adj_e is None else round(adj_e, 3),
+            )
+            overlay_groups.setdefault(key, []).append(ann)
+
+    with tempfile.TemporaryDirectory(prefix="snaplin_vid_ann_") as td:
+        td_path = Path(td)
+        cmd: list[str] = ["ffmpeg", "-y"]
+        if start_sec is not None:
+            cmd += ["-ss", f"{trim_off:.3f}"]
+        if end_sec is not None:
+            cmd += ["-to", f"{float(end_sec):.3f}"]
+        cmd += ["-protocol_whitelist", "file", "-i", str(resolved_in)]
+
+        overlay_inputs: list[tuple[int, Optional[float], Optional[float]]] = []
+        next_input_idx = 1
+        for idx, ((s_key, e_key), group_anns) in enumerate(overlay_groups.items()):
+            png_path = td_path / f"ov_{idx}.png"
+            ov_pil = render_annotations_overlay_to_pil(vid_w, vid_h, group_anns)
+            ov_pil.save(png_path, format="PNG")
+            cmd += ["-protocol_whitelist", "file", "-i", str(png_path.resolve())]
+            overlay_inputs.append((next_input_idx, s_key, e_key))
+            next_input_idx += 1
+
+        use_src_audio = info.has_audio and (preset.id == "original" or akbps > 0)
+        anull_idx: Optional[int] = None
+        if not use_src_audio:
+            anull_idx = next_input_idx
+            cmd += ["-f", "lavfi", "-i", "anullsrc=channel_layout=stereo:sample_rate=44100"]
+
+        filter_parts: list[str] = []
+        cur_v = "0:v"
+        stage_n = 0
+
+        for ann, b_s, b_e in blur_anns:
+            x = int(round(min(ann.x, ann.x2)))
+            y = int(round(min(ann.y, ann.y2)))
+            w = int(round(abs(ann.x2 - ann.x)))
+            h = int(round(abs(ann.y2 - ann.y)))
+            bx = max(0, min(vid_w - 4, x))
+            by = max(0, min(vid_h - 4, y))
+            bw = max(4, min(vid_w - bx, w))
+            bh = max(4, min(vid_h - by, h))
+            blk = max(3, int(ann.block_px))
+            en = _annotation_enable_expr(b_s, b_e)
+            main_lbl = f"bm{stage_n}"
+            src_lbl = f"bs{stage_n}"
+            flt_lbl = f"bf{stage_n}"
+            out_lbl = f"bv{stage_n}"
+            if ann.variant == "smooth":
+                blur_op = "boxblur=8:2"
+            else:
+                pw = max(2, bw // blk)
+                ph = max(2, bh // blk)
+                blur_op = f"scale={pw}:{ph}:flags=neighbor,scale={bw}:{bh}:flags=neighbor"
+            filter_parts.append(f"[{cur_v}]split[{main_lbl}][{src_lbl}]")
+            filter_parts.append(f"[{src_lbl}]crop={bw}:{bh}:{bx}:{by},{blur_op}[{flt_lbl}]")
+            filter_parts.append(f"[{main_lbl}][{flt_lbl}]overlay={bx}:{by}{en}[{out_lbl}]")
+            cur_v = out_lbl
+            stage_n += 1
+
+        for inp_idx, o_s, o_e in overlay_inputs:
+            en = _annotation_enable_expr(o_s, o_e)
+            out_lbl = f"ov{stage_n}"
+            filter_parts.append(f"[{cur_v}][{inp_idx}:v]overlay=0:0{en}[{out_lbl}]")
+            cur_v = out_lbl
+            stage_n += 1
+
+        filter_parts.append(f"[{cur_v}]{vf_scale}[outv]")
+        cmd += [
+            "-filter_complex",
+            ";".join(filter_parts),
+            "-map",
+            "[outv]",
+            "-map",
+            "0:a:0" if use_src_audio else f"{anull_idx}:a:0",
+            "-c:v",
+            "libx264",
+            "-profile:v",
+            "baseline",
+            "-level:v",
+            h264_level,
+            "-refs",
+            "1",
+            "-g",
+            "60",
+            "-preset",
+            "veryfast" if preset.id == "original" else "medium",
+            "-pix_fmt",
+            "yuv420p",
+            "-vsync",
+            "cfr",
+            "-r",
+            "30",
+        ]
+        if preset.id == "original":
+            cmd += ["-crf", "18"]
+        else:
+            cmd += [
+                "-b:v",
+                f"{vkbps}k",
+                "-maxrate",
+                f"{int(vkbps * 1.35)}k",
+                "-bufsize",
+                f"{int(vkbps * 2.0)}k",
+            ]
+        if use_src_audio:
+            target_a = 128 if preset.id == "original" else akbps
+            cmd += ["-c:a", "aac", "-profile:a", "aac_low", "-ar", "44100", "-ac", "2", "-b:a", f"{target_a}k"]
+        else:
+            cmd += ["-c:a", "aac", "-profile:a", "aac_low", "-ar", "44100", "-ac", "2", "-b:a", "32k", "-shortest"]
+        cmd += ["-movflags", "+faststart", str(resolved_out)]
+        subprocess.run(cmd, check=True, capture_output=True)
+    return (output_mp4, orig_bytes, output_mp4.stat().st_size)
+
+
 def export_video_to_gif(
     input_mp4: Path,
     output_gif: Path,
@@ -973,11 +1222,33 @@ def export_video_to_gif(
     width: int = 800,
     start_sec: Optional[float] = None,
     end_sec: Optional[float] = None,
+    scene: Optional["Scene"] = None,
 ) -> Path:
-    """Convert a video (or segment) to an adaptive-palette animated GIF."""
+    """Convert a video (or segment) to an adaptive-palette animated GIF, burning scene annotations if given."""
     if not shutil.which("ffmpeg"):
         raise RuntimeError("ffmpeg is required for Video-to-GIF export.")
     output_gif.parent.mkdir(parents=True, exist_ok=True)
+    if scene is not None and scene.annotations:
+        with tempfile.TemporaryDirectory(prefix="snaplin_gif_ann_") as td:
+            tmp_mp4 = Path(td) / "annotated.mp4"
+            render_annotated_video(
+                input_mp4,
+                tmp_mp4,
+                scene,
+                preset_id="original",
+                start_sec=start_sec,
+                end_sec=end_sec,
+            )
+            return export_video_to_gif(
+                tmp_mp4,
+                output_gif,
+                fps=fps,
+                width=width,
+                start_sec=None,
+                end_sec=None,
+                scene=None,
+            )
+
     cmd = ["ffmpeg", "-y"]
     if start_sec is not None:
         cmd += ["-ss", f"{max(0.0, start_sec):.3f}"]

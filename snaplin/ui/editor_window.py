@@ -2,11 +2,13 @@
 
 from __future__ import annotations
 
+import shutil
 import subprocess
 from pathlib import Path
 from typing import Callable, Optional
 
 import gi
+from PIL import Image
 
 gi.require_version("Gtk", "4.0")
 gi.require_version("Gdk", "4.0")
@@ -18,14 +20,22 @@ from snaplin.editor.canvas_widget import EditorCanvas
 from snaplin.editor.stamps import get_builtin_stamps
 from snaplin.export.still import copy_file_to_clipboard, copy_png_to_clipboard, encode_still, save_still
 from snaplin.i18n import tr
-from snaplin.library.store import CaptureRecord, LibraryStore
+from snaplin.library.store import CaptureRecord, ImportedFileRecord, LibraryStore
 from snaplin.models.commands import EditTextCommand, RestyleAnnotationCommand, SetEffectsCommand
 from snaplin.models.frame import CaptureFrame
 from snaplin.models.scene import Annotation, ImageEffects, Scene
-from snaplin.system import ensure_captures_dir
+from snaplin.system import (
+    ensure_captures_dir,
+    next_copy_name,
+    sanitize_ascii_filename,
+    save_image_to_captures_dir,
+    save_video_to_captures_dir,
+)
 from snaplin.ui.exports_view import ExportJobStore, ExportsView, SnapLinSpinner
+from snaplin.ui.imported_view import ImportedFilesView
 from snaplin.ui.library_view import LibraryView
-from snaplin.ui.video_editor_widget import VideoEditorWidget
+from snaplin.ui.video_editor_widget import TIMELINE_MAX_HEIGHT, TIMELINE_MIN_HEIGHT, VideoEditorWidget
+from snaplin.ui.widgets import create_action_button, create_toggle_button, show_popover_menu
 from snaplin.video.recorder import extract_video_frame
 
 
@@ -83,6 +93,11 @@ class EditorWindow(Adw.ApplicationWindow):
         self._on_open_settings = on_open_settings
 
         self._current_record: Optional[CaptureRecord] = None
+        self._current_imported: Optional[ImportedFileRecord] = None
+        self._copied_image_disk_path: Optional[Path] = None
+        self._active_media_mode: str = "empty"
+        self._video_annotate_active: bool = False
+        self._syncing_video_time: bool = False
         self._dirty = False
         self._tool_buttons: dict[str, Gtk.ToggleButton] = {}
         self._sidebar_user_visible: bool = bool(config.editor_sidebar_visible)
@@ -137,6 +152,10 @@ class EditorWindow(Adw.ApplicationWindow):
         btn_tab_lib.set_group(btn_tab_ed)
         btn_tab_lib.connect("toggled", self._on_tab_toggled, "library")
 
+        btn_tab_imp = Gtk.ToggleButton(label=tr("tab_imported"))
+        btn_tab_imp.set_group(btn_tab_ed)
+        btn_tab_imp.connect("toggled", self._on_tab_toggled, "imported")
+
         btn_tab_exp = Gtk.ToggleButton()
         btn_tab_exp.set_group(btn_tab_ed)
         exp_box = Gtk.Box(orientation=Gtk.Orientation.HORIZONTAL, spacing=6)
@@ -149,7 +168,12 @@ class EditorWindow(Adw.ApplicationWindow):
         btn_tab_exp.set_child(exp_box)
         btn_tab_exp.connect("toggled", self._on_tab_toggled, "exports")
 
-        for tid, tbtn in (("editor", btn_tab_ed), ("library", btn_tab_lib), ("exports", btn_tab_exp)):
+        for tid, tbtn in (
+            ("editor", btn_tab_ed),
+            ("library", btn_tab_lib),
+            ("imported", btn_tab_imp),
+            ("exports", btn_tab_exp),
+        ):
             self._tab_buttons[tid] = tbtn
             switcher_box.append(tbtn)
         self._btn_tab_exports = btn_tab_exp
@@ -212,7 +236,7 @@ class EditorWindow(Adw.ApplicationWindow):
         self._vpaned = Gtk.Paned(orientation=Gtk.Orientation.VERTICAL)
         self._vpaned.set_wide_handle(True)
         self._vpaned.set_resize_start_child(True)
-        self._vpaned.set_shrink_start_child(True)
+        self._vpaned.set_shrink_start_child(False)
         self._vpaned.set_resize_end_child(False)
         self._vpaned.set_shrink_end_child(True)
         self._vpaned.set_hexpand(True)
@@ -220,7 +244,7 @@ class EditorWindow(Adw.ApplicationWindow):
 
         workspace = Gtk.Box(orientation=Gtk.Orientation.VERTICAL, spacing=0)
 
-        # Image Tool Ribbon (hidden automatically when viewing a Video)
+        # Image/Video Tool Ribbon (visible for Images and when Video Annotation mode is active)
         self._tool_ribbon = Gtk.Box(orientation=Gtk.Orientation.VERTICAL, spacing=0)
         tool_scroll = Gtk.ScrolledWindow()
         tool_scroll.set_policy(Gtk.PolicyType.AUTOMATIC, Gtk.PolicyType.NEVER)
@@ -253,7 +277,7 @@ class EditorWindow(Adw.ApplicationWindow):
         self._hpaned = Gtk.Paned(orientation=Gtk.Orientation.HORIZONTAL)
         self._hpaned.set_wide_handle(True)
         self._hpaned.set_resize_start_child(True)
-        self._hpaned.set_shrink_start_child(True)
+        self._hpaned.set_shrink_start_child(False)
         self._hpaned.set_resize_end_child(False)
         self._hpaned.set_shrink_end_child(True)
         self._hpaned.set_hexpand(True)
@@ -262,6 +286,7 @@ class EditorWindow(Adw.ApplicationWindow):
         self._media_stack = Gtk.Stack()
         self._media_stack.set_hexpand(True)
         self._media_stack.set_vexpand(True)
+        self._media_stack.set_size_request(480, 300)
 
         # Empty state
         empty_box = Gtk.Box(orientation=Gtk.Orientation.VERTICAL, spacing=10)
@@ -271,8 +296,16 @@ class EditorWindow(Adw.ApplicationWindow):
         elbl.add_css_class("title-3")
         esub = Gtk.Label(label=tr("empty_subtitle"))
         esub.add_css_class("dim-label")
+        ebtn_imp = create_action_button(
+            tr("empty_btn_import"),
+            icon_name="document-open-symbolic",
+            css_classes=("suggested-action",),
+            on_clicked=lambda _b: self._open_import_tab_and_prompt(),
+        )
+        ebtn_imp.set_halign(Gtk.Align.CENTER)
         empty_box.append(elbl)
         empty_box.append(esub)
+        empty_box.append(ebtn_imp)
         self._media_stack.add_named(empty_box, "empty")
 
         # Image canvas
@@ -285,6 +318,8 @@ class EditorWindow(Adw.ApplicationWindow):
         self._canvas_scroll = Gtk.ScrolledWindow()
         self._canvas_scroll.set_hexpand(True)
         self._canvas_scroll.set_vexpand(True)
+        self._canvas_scroll.set_min_content_width(480)
+        self._canvas_scroll.set_min_content_height(300)
         self._canvas_scroll.set_child(self._canvas)
         self._media_stack.add_named(self._canvas_scroll, "image")
 
@@ -299,6 +334,15 @@ class EditorWindow(Adw.ApplicationWindow):
             on_export_started=self._on_export_started,
             on_export_finished=self._on_export_finished,
             on_export_failed=self._on_export_failed,
+            on_annotate_mode_changed=self._on_video_annotate_mode_changed,
+            on_video_scene_changed=self._on_video_scene_changed,
+            on_video_selection_changed=self._on_video_selection_changed,
+            on_request_video_text=self._open_video_text_dialog,
+            get_next_copy_title=self._next_copy_title,
+            initial_timeline_height=self._config.video_timeline_height,
+            on_timeline_height_changed=self._on_video_timeline_height_changed,
+            on_before_export_annotations=self._commit_video_ann_time_spins,
+            on_duration_changed=self._on_video_duration_changed,
         )
         self._media_stack.add_named(self._video_editor, "video")
         self._media_stack.set_visible_child_name("empty")
@@ -364,7 +408,16 @@ class EditorWindow(Adw.ApplicationWindow):
         )
         self._view_stack.add_titled(self._library_view, "library", tr("tab_library"))
 
-        # --- View 3: Exports & Compression ---
+        # --- View 3: Imported Files ---
+        self._imported_view = ImportedFilesView(
+            store=self._store,
+            on_open_imported=self.open_imported_record,
+            on_toast=self.show_toast,
+            config=self._config,
+        )
+        self._view_stack.add_titled(self._imported_view, "imported", tr("tab_imported"))
+
+        # --- View 4: Exports & Compression ---
         self._exports_view = ExportsView(store=self._export_store, on_toast=self.show_toast)
         self._view_stack.add_titled(self._exports_view, "exports", tr("tab_exports"))
 
@@ -376,7 +429,9 @@ class EditorWindow(Adw.ApplicationWindow):
 
         self.refresh_recent_tray()
         self._library_view.refresh()
+        self._imported_view.refresh()
         self._sync_export_tab_indicator()
+        self._set_editor_mode_ui("empty")
         GLib.idle_add(self._apply_initial_paned_positions)
 
     def _on_tab_toggled(self, btn: Gtk.ToggleButton, tab_name: str) -> None:
@@ -439,24 +494,31 @@ class EditorWindow(Adw.ApplicationWindow):
     def refresh_language(self) -> None:
         """Rebuild EditorWindow UI in-place to apply a new language without closing the window."""
         cur_rec = self._current_record
+        cur_imp = self._current_imported
         active_tab = self._view_stack.get_visible_child_name() if hasattr(self, "_view_stack") else "editor"
         if hasattr(self, "_video_editor"):
             self._video_editor.unload()
         self._current_record = None
+        self._current_imported = None
         self._build_ui()
         if cur_rec is not None:
             try:
                 self.open_record(self._store.get(cur_rec.id), force=True)
             except KeyError:
                 pass
-        if active_tab in ("library", "exports"):
+        elif cur_imp is not None:
+            try:
+                self.open_imported_record(self._store.get_imported(cur_imp.id))
+            except KeyError:
+                pass
+        if active_tab in ("library", "imported", "exports"):
             self._view_stack.set_visible_child_name(active_tab)
 
     def _apply_initial_paned_positions(self) -> bool:
         w = self.get_width() or self.get_default_size()[0] or 1280
         h = self.get_height() or self.get_default_size()[1] or 820
-        sb_w = max(180, min(w - 300, int(self._config.editor_sidebar_width)))
-        tr_h = max(84, min(h - 240, int(self._config.editor_tray_height)))
+        sb_w = max(180, min(max(180, w - 480), int(self._config.editor_sidebar_width)))
+        tr_h = max(84, min(max(84, h - 420), int(self._config.editor_tray_height)))
         self._hpaned.set_position(w - sb_w)
         self._vpaned.set_position(h - tr_h - 48)
         self._layout_initialized = True
@@ -467,7 +529,7 @@ class EditorWindow(Adw.ApplicationWindow):
             return
         total = paned.get_width()
         pos = paned.get_position()
-        if total > 300 and 160 <= (total - pos) <= total - 240:
+        if total > 480 and 160 <= (total - pos) <= total - 480:
             self._config.editor_sidebar_width = int(total - pos)
 
     def _on_vpaned_moved(self, paned: Gtk.Paned, _pspec) -> None:
@@ -475,7 +537,7 @@ class EditorWindow(Adw.ApplicationWindow):
             return
         total = paned.get_height()
         pos = paned.get_position()
-        if total > 240 and 72 <= (total - pos) <= total - 180:
+        if total > 420 and 72 <= (total - pos) <= total - 420:
             self._config.editor_tray_height = int(total - pos)
 
     def _is_text_input_focused(self) -> bool:
@@ -485,18 +547,52 @@ class EditorWindow(Adw.ApplicationWindow):
         return isinstance(focus, (Gtk.Editable, Gtk.Text, Gtk.Entry, Gtk.TextView, Gtk.SpinButton))
 
     def _on_window_key_pressed(self, _ctrl, keyval: int, _keycode: int, state) -> bool:
-        if self._view_stack.get_visible_child_name() != "editor":
-            return False
+        visible_tab = self._view_stack.get_visible_child_name()
         if self._is_text_input_focused():
             return False
         ctrl = bool(state & Gdk.ModifierType.CONTROL_MASK)
         alt = bool(state & Gdk.ModifierType.ALT_MASK)
         shift = bool(state & Gdk.ModifierType.SHIFT_MASK)
+        super_m = bool(state & getattr(Gdk.ModifierType, "SUPER_MASK", 0))
+
+        # OS-style Ctrl++ / Ctrl+- / Ctrl+0 item zoom in Library & Imported Files views
+        if visible_tab in ("library", "imported") and ctrl and not alt and not super_m:
+            target_view = self._library_view if visible_tab == "library" else self._imported_view
+            if keyval in (Gdk.KEY_plus, Gdk.KEY_equal, Gdk.KEY_KP_Add):
+                target_view.step_zoom(1)
+                return True
+            if keyval in (Gdk.KEY_minus, Gdk.KEY_KP_Subtract):
+                target_view.step_zoom(-1)
+                return True
+            if keyval in (Gdk.KEY_0, Gdk.KEY_KP_0):
+                target_view.set_zoom(1.0)
+                return True
+            return False
+
+        if visible_tab != "editor":
+            return False
+
+        # Spacebar ALWAYS toggles Play/Pause when a video is open in the Editor
+        if (
+            self._active_media_mode == "video"
+            and not ctrl
+            and not alt
+            and not shift
+            and not super_m
+            and keyval in (Gdk.KEY_space, Gdk.KEY_KP_Space)
+        ):
+            self._video_editor.toggle_play()
+            return True
+
         if ctrl and not alt and not shift and keyval in (Gdk.KEY_c, Gdk.KEY_C):
-            if self._current_record is not None:
+            if self._current_record is not None or self._current_imported is not None:
                 self._copy_to_clipboard()
                 return True
-        if ctrl and not alt and not shift and self._current_record is not None and self._current_record.media_type == "image":
+        can_undo_redo = (
+            self._active_media_mode == "image"
+            or (self._active_media_mode == "video" and self._video_annotate_active)
+        )
+        if ctrl and not alt and not shift and can_undo_redo:
             if keyval in (Gdk.KEY_z, Gdk.KEY_Z):
                 self._undo()
                 return True
@@ -513,8 +609,10 @@ class EditorWindow(Adw.ApplicationWindow):
         self._sidebar_user_visible = btn.get_active()
         self._config.editor_sidebar_visible = self._sidebar_user_visible
         self._config.save()
-        is_video = self._current_record is not None and self._current_record.media_type == "video"
-        self._sidebar.set_visible(self._sidebar_user_visible and not is_video)
+        can_sidebar = self._active_media_mode == "image" or (
+            self._active_media_mode == "video" and self._video_annotate_active
+        )
+        self._sidebar.set_visible(self._sidebar_user_visible and can_sidebar)
 
     def _build_sidebar(self) -> Gtk.Widget:
         scroll = Gtk.ScrolledWindow()
@@ -583,57 +681,100 @@ class EditorWindow(Adw.ApplicationWindow):
         st_row.append(self._stamp_drop)
         box.append(st_row)
 
-        self._del_obj_btn = Gtk.Button(label=tr("btn_delete_obj"))
-        self._del_obj_btn.add_css_class("destructive-action")
-        self._del_obj_btn.set_sensitive(False)
-        self._del_obj_btn.connect("clicked", lambda _b: self._canvas.delete_selected())
+        self._del_obj_btn = create_action_button(
+            tr("btn_delete_obj"),
+            css_classes=("destructive-action",),
+            on_clicked=lambda _b: self._delete_selected_annotation(),
+            sensitive=False,
+        )
         box.append(self._del_obj_btn)
 
-        self._edit_txt_btn = Gtk.Button(label=tr("btn_edit_text"))
-        self._edit_txt_btn.set_sensitive(False)
-        self._edit_txt_btn.connect("clicked", self._edit_selected_text)
+        self._edit_txt_btn = create_action_button(
+            tr("btn_edit_text"),
+            on_clicked=self._edit_selected_text,
+            sensitive=False,
+        )
         box.append(self._edit_txt_btn)
 
-        box.append(Gtk.Separator(orientation=Gtk.Orientation.HORIZONTAL))
+        # Video annotation temporal interval controls (visible only in Video Annotate mode)
+        self._video_time_section = Gtk.Box(orientation=Gtk.Orientation.VERTICAL, spacing=8)
+        self._video_time_section.append(Gtk.Separator(orientation=Gtk.Orientation.HORIZONTAL))
+        lbl_vt = Gtk.Label(label=tr("vid_ann_time_header"), xalign=0)
+        lbl_vt.add_css_class("heading")
+        self._video_time_section.append(lbl_vt)
+
+        vs_row = Gtk.Box(orientation=Gtk.Orientation.HORIZONTAL, spacing=6)
+        vs_row.append(Gtk.Label(label=tr("vid_ann_start"), xalign=0, hexpand=True))
+        self._vid_start_spin = Gtk.SpinButton.new_with_range(0.0, 36000.0, 0.1)
+        self._vid_start_spin.set_digits(1)
+        self._vid_start_spin.connect("value-changed", self._on_video_ann_time_changed)
+        vs_row.append(self._vid_start_spin)
+        self._video_time_section.append(vs_row)
+
+        ve_row = Gtk.Box(orientation=Gtk.Orientation.HORIZONTAL, spacing=6)
+        ve_row.append(Gtk.Label(label=tr("vid_ann_end"), xalign=0, hexpand=True))
+        self._vid_end_spin = Gtk.SpinButton.new_with_range(0.0, 36000.0, 0.1)
+        self._vid_end_spin.set_digits(1)
+        self._vid_end_spin.connect("value-changed", self._on_video_ann_time_changed)
+        ve_row.append(self._vid_end_spin)
+        self._video_time_section.append(ve_row)
+
+        self._vid_use_span_btn = create_action_button(
+            tr("vid_ann_use_span"),
+            on_clicked=lambda _b: self._apply_timeline_span_to_selected_ann(),
+            sensitive=False,
+        )
+        self._video_time_section.append(self._vid_use_span_btn)
+        self._video_time_section.set_visible(False)
+        box.append(self._video_time_section)
+
+        # Image Effects section (visible only in Image mode)
+        self._effects_section = Gtk.Box(orientation=Gtk.Orientation.VERTICAL, spacing=10)
+        self._effects_section.append(Gtk.Separator(orientation=Gtk.Orientation.HORIZONTAL))
 
         lbl_fx = Gtk.Label(label=tr("sidebar_effects"), xalign=0)
         lbl_fx.add_css_class("heading")
-        box.append(lbl_fx)
+        self._effects_section.append(lbl_fx)
 
         b_row = Gtk.Box(orientation=Gtk.Orientation.HORIZONTAL, spacing=6)
         b_row.append(Gtk.Label(label=tr("sidebar_border"), xalign=0, hexpand=True))
         self._border_spin = Gtk.SpinButton.new_with_range(0, 32, 1)
         b_row.append(self._border_spin)
-        box.append(b_row)
+        self._effects_section.append(b_row)
 
         self._shadow_chk = Gtk.CheckButton(label=tr("chk_shadow"))
         self._trim_chk = Gtk.CheckButton(label=tr("chk_autotrim"))
-        box.append(self._shadow_chk)
-        box.append(self._trim_chk)
+        self._effects_section.append(self._shadow_chk)
+        self._effects_section.append(self._trim_chk)
 
         e_row = Gtk.Box(orientation=Gtk.Orientation.HORIZONTAL, spacing=6)
         e_row.append(Gtk.Label(label=tr("sidebar_edge"), xalign=0, hexpand=True))
         self._edge_opts = ["none", "torn", "wave", "saw", "fade"]
         self._edge_drop = Gtk.DropDown(model=Gtk.StringList.new(self._edge_opts))
         e_row.append(self._edge_drop)
-        box.append(e_row)
+        self._effects_section.append(e_row)
 
         flt_row = Gtk.Box(orientation=Gtk.Orientation.HORIZONTAL, spacing=6)
         flt_row.append(Gtk.Label(label=tr("sidebar_filter"), xalign=0, hexpand=True))
         self._flt_opts = ["none", "grayscale", "invert", "soften", "sharpen"]
         self._flt_drop = Gtk.DropDown(model=Gtk.StringList.new(self._flt_opts))
         flt_row.append(self._flt_drop)
-        box.append(flt_row)
+        self._effects_section.append(flt_row)
 
         fx_btns = Gtk.Box(orientation=Gtk.Orientation.HORIZONTAL, spacing=6)
-        btn_apply_fx = Gtk.Button(label=tr("btn_apply_effects"))
-        btn_apply_fx.add_css_class("suggested-action")
-        btn_apply_fx.connect("clicked", lambda _b: self._apply_effects_panel())
-        btn_rot = Gtk.Button(label=tr("btn_rotate_90"))
-        btn_rot.connect("clicked", lambda _b: self._rotate_90())
+        btn_apply_fx = create_action_button(
+            tr("btn_apply_effects"),
+            css_classes=("suggested-action",),
+            on_clicked=lambda _b: self._apply_effects_panel(),
+        )
+        btn_rot = create_action_button(
+            tr("btn_rotate_90"),
+            on_clicked=lambda _b: self._rotate_90(),
+        )
         fx_btns.append(btn_apply_fx)
         fx_btns.append(btn_rot)
-        box.append(fx_btns)
+        self._effects_section.append(fx_btns)
+        box.append(self._effects_section)
 
         scroll.set_child(box)
         return scroll
@@ -641,9 +782,26 @@ class EditorWindow(Adw.ApplicationWindow):
     def show_toast(self, msg: str) -> None:
         self._toast_overlay.add_toast(Adw.Toast.new(msg))
 
+    def _open_import_tab_and_prompt(self) -> None:
+        self._view_stack.set_visible_child_name("imported")
+        self._imported_view.prompt_import_files()
+
+    def _next_copy_title(self, base_title: str) -> str:
+        return next_copy_name(
+            base_title,
+            existing_names=self._store.all_titles(),
+            directory=self._config.resolved_captures_dir(),
+        )
+
+    def _active_overlay_target(self):
+        if self._active_media_mode == "video" and self._video_annotate_active:
+            return self._video_editor.annotation_overlay
+        return self._canvas
+
     def _on_tool_toggled(self, btn: Gtk.ToggleButton, tool_id: str) -> None:
         if btn.get_active():
             self._canvas.style.tool = tool_id
+            self._video_editor.annotation_overlay.style.tool = tool_id
             defaults = {
                 "arrow": "barbed",
                 "shape": "rectangle",
@@ -654,10 +812,16 @@ class EditorWindow(Adw.ApplicationWindow):
                 self._variant_drop.set_selected(self._variant_options.index(defaults[tool_id]))
 
     def _set_active_color(self, _btn, hexcol: str) -> None:
-        self._canvas.style.stroke_color = hexcol
-        self._canvas.style.fill_color = hexcol
-        if self._canvas.selected_id is not None:
-            ann = self._canvas.scene.get(self._canvas.selected_id)
+        for st in (self._canvas.style, self._video_editor.annotation_overlay.style):
+            st.stroke_color = hexcol
+            st.fill_color = hexcol
+
+        target = self._active_overlay_target()
+        if target.selected_id is not None:
+            try:
+                ann = target.scene.get(target.selected_id)
+            except KeyError:
+                return
             old = ann.clone()
             new = ann.clone()
             new.stroke.color = hexcol
@@ -665,19 +829,25 @@ class EditorWindow(Adw.ApplicationWindow):
                 new.fill = hexcol
             elif new.kind == "text":
                 new.text_color = hexcol
-            self._canvas.undo_stack.push(RestyleAnnotationCommand(ann.id, old, new), self._canvas.scene)
-            self._on_scene_changed()
-            self._canvas.queue_draw()
+            target.undo_stack.push(RestyleAnnotationCommand(ann.id, old, new), target.scene)
+            if target is self._canvas:
+                self._on_scene_changed()
+            else:
+                self._on_video_scene_changed(target.scene)
+            target.queue_draw()
 
     def _on_style_prop_changed(self, *_args) -> None:
-        self._canvas.style.stroke_width = float(self._width_spin.get_value())
-        self._canvas.style.font_size = float(self._font_spin.get_value())
+        sw = float(self._width_spin.get_value())
+        fs = float(self._font_spin.get_value())
         v_idx = int(self._variant_drop.get_selected())
-        if 0 <= v_idx < len(self._variant_options):
-            self._canvas.style.variant = self._variant_options[v_idx]
+        variant = self._variant_options[v_idx] if 0 <= v_idx < len(self._variant_options) else "barbed"
         s_idx = int(self._stamp_drop.get_selected())
-        if 0 <= s_idx < len(self._stamps_list):
-            self._canvas.style.stamp_id = self._stamps_list[s_idx][0]
+        stamp_id = self._stamps_list[s_idx][0] if 0 <= s_idx < len(self._stamps_list) else "check"
+        for st in (self._canvas.style, self._video_editor.annotation_overlay.style):
+            st.stroke_width = sw
+            st.font_size = fs
+            st.variant = variant
+            st.stamp_id = stamp_id
 
     def _apply_effects_panel(self) -> None:
         if self._canvas.frame is None:
@@ -716,6 +886,8 @@ class EditorWindow(Adw.ApplicationWindow):
             self._flt_drop.set_selected(self._flt_opts.index(eff.filter_style))
 
     def _on_selection_changed(self, ann_id: Optional[int]) -> None:
+        if self._active_media_mode != "image":
+            return
         self._del_obj_btn.set_sensitive(ann_id is not None)
         can_edit_txt = False
         if ann_id is not None:
@@ -725,14 +897,107 @@ class EditorWindow(Adw.ApplicationWindow):
                 pass
         self._edit_txt_btn.set_sensitive(can_edit_txt)
 
-    def _edit_selected_text(self, _btn) -> None:
-        if self._canvas.selected_id is not None:
+    def _on_video_selection_changed(self, ann_id: Optional[int]) -> None:
+        if self._active_media_mode != "video":
+            return
+        overlay = self._video_editor.annotation_overlay
+        self._del_obj_btn.set_sensitive(ann_id is not None)
+        can_edit_txt = False
+        ann = overlay.selected_annotation()
+        if ann is not None:
+            can_edit_txt = ann.kind in ("text", "callout", "step")
+            self._syncing_video_time = True
             try:
-                self._open_text_dialog(self._canvas.scene.get(self._canvas.selected_id))
+                s = float(ann.start_sec if ann.start_sec is not None else 0.0)
+                e = float(ann.end_sec if ann.end_sec is not None else self._video_editor._duration)
+                self._vid_start_spin.set_value(s)
+                self._vid_end_spin.set_value(e)
+            finally:
+                self._syncing_video_time = False
+        self._edit_txt_btn.set_sensitive(can_edit_txt)
+        self._vid_start_spin.set_sensitive(ann is not None)
+        self._vid_end_spin.set_sensitive(ann is not None)
+        self._vid_use_span_btn.set_sensitive(ann is not None)
+
+    def _on_video_timeline_height_changed(self, height: int) -> None:
+        clamped = max(TIMELINE_MIN_HEIGHT, min(TIMELINE_MAX_HEIGHT, int(height)))
+        self._config.video_timeline_height = clamped
+
+    def _commit_video_ann_time_spins(self) -> None:
+        if self._active_media_mode != "video":
+            return
+        if hasattr(self, "_vid_start_spin") and self._vid_start_spin.get_sensitive():
+            self._vid_start_spin.update()
+        if hasattr(self, "_vid_end_spin") and self._vid_end_spin.get_sensitive():
+            self._vid_end_spin.update()
+
+    def _on_video_duration_changed(self, duration: float) -> None:
+        max_dur = max(0.1, float(duration))
+        self._syncing_video_time = True
+        try:
+            self._vid_start_spin.set_range(0.0, max_dur)
+            self._vid_end_spin.set_range(0.0, max_dur)
+        finally:
+            self._syncing_video_time = False
+
+    def _on_video_ann_time_changed(self, *_args) -> None:
+        if self._syncing_video_time or self._active_media_mode != "video":
+            return
+        s = float(self._vid_start_spin.get_value())
+        e = float(self._vid_end_spin.get_value())
+        if e < s:
+            e = s
+            self._syncing_video_time = True
+            try:
+                self._vid_end_spin.set_value(e)
+            finally:
+                self._syncing_video_time = False
+        self._video_editor.annotation_overlay.set_selected_time_range(
+            s, e, max_duration=self._video_editor._duration
+        )
+
+    def _apply_timeline_span_to_selected_ann(self) -> None:
+        s = float(self._video_editor._timeline.in_sec)
+        e = float(self._video_editor._timeline.out_sec)
+        self._syncing_video_time = True
+        try:
+            self._vid_start_spin.set_value(s)
+            self._vid_end_spin.set_value(e)
+        finally:
+            self._syncing_video_time = False
+        self._video_editor.annotation_overlay.set_selected_time_range(
+            s, e, max_duration=self._video_editor._duration
+        )
+
+    def _on_video_annotate_mode_changed(self, active: bool) -> None:
+        self._video_annotate_active = bool(active)
+        if active and "crop" in self._tool_buttons and self._tool_buttons["crop"].get_active():
+            self._tool_buttons["arrow"].set_active(True)
+        self._set_editor_mode_ui(self._active_media_mode)
+        self._on_video_selection_changed(self._video_editor.annotation_overlay.selected_id)
+
+    def _delete_selected_annotation(self) -> None:
+        self._active_overlay_target().delete_selected()
+
+    def _edit_selected_text(self, _btn) -> None:
+        target = self._active_overlay_target()
+        if target.selected_id is not None:
+            try:
+                ann = target.scene.get(target.selected_id)
+                if target is self._canvas:
+                    self._open_text_dialog(ann)
+                else:
+                    self._open_video_text_dialog(ann)
             except KeyError:
                 pass
 
     def _open_text_dialog(self, ann: Annotation) -> None:
+        self._prompt_annotation_text(ann, target=self._canvas)
+
+    def _open_video_text_dialog(self, ann: Annotation) -> None:
+        self._prompt_annotation_text(ann, target=self._video_editor.annotation_overlay)
+
+    def _prompt_annotation_text(self, ann: Annotation, *, target) -> None:
         dlg = Gtk.Dialog(title=tr("dlg_edit_text"), transient_for=self, modal=True)
         dlg.add_button(tr("btn_cancel"), Gtk.ResponseType.CANCEL)
         dlg.add_button(tr("btn_apply"), Gtk.ResponseType.OK)
@@ -750,9 +1015,12 @@ class EditorWindow(Adw.ApplicationWindow):
             if resp == Gtk.ResponseType.OK:
                 new_t = entry.get_text()
                 if new_t != ann.text:
-                    self._canvas.undo_stack.push(EditTextCommand(ann.id, ann.text, new_t), self._canvas.scene)
-                    self._on_scene_changed()
-                    self._canvas.queue_draw()
+                    target.undo_stack.push(EditTextCommand(ann.id, ann.text, new_t), target.scene)
+                    if target is self._canvas:
+                        self._on_scene_changed()
+                    else:
+                        self._on_video_scene_changed(target.scene)
+                    target.queue_draw()
             d.destroy()
 
         dlg.connect("response", on_resp)
@@ -763,40 +1031,136 @@ class EditorWindow(Adw.ApplicationWindow):
         self._persist_current()
 
     def _persist_current(self) -> None:
-        if self._current_record is None or self._current_record.media_type != "image" or self._canvas.frame is None:
+        if self._canvas.frame is None:
+            return
+        if self._current_imported is not None and self._current_imported.media_type == "image":
+            imp = self._current_imported
+            copy_title = self._next_copy_title(imp.title)
+            try:
+                new_rec = self._store.insert_image(
+                    self._canvas.frame, self._canvas.scene, title=copy_title
+                )
+                png_bytes = encode_still(self._canvas.frame, self._canvas.scene, "png")
+                saved_path = save_image_to_captures_dir(
+                    self._config.resolved_captures_dir(), copy_title, png_bytes
+                )
+                self._current_record = new_rec
+                self._current_imported = None
+                self._copied_image_disk_path = saved_path
+                self._dirty = False
+                self._btn_delete_cur.set_sensitive(True)
+                self._status_lbl.set_text(
+                    f"📷 {new_rec.title}  •  {self._canvas.frame.width} × {self._canvas.frame.height} px"
+                )
+                self.schedule_refresh_tray()
+                self.show_toast(tr("toast_imported_copy_created", path=str(saved_path)))
+            except Exception as exc:
+                self.show_toast(tr("toast_save_project_error", error=exc))
+            return
+
+        if self._current_record is None or self._current_record.media_type != "image":
             return
         try:
             self._store.update_scene(self._current_record.id, self._canvas.frame, self._canvas.scene)
+            if self._copied_image_disk_path is not None and self._copied_image_disk_path.parent.exists():
+                png_bytes = encode_still(self._canvas.frame, self._canvas.scene, "png")
+                tmp = self._copied_image_disk_path.with_name(f".{self._copied_image_disk_path.name}.tmp")
+                tmp.write_bytes(png_bytes)
+                tmp.replace(self._copied_image_disk_path)
             self._dirty = False
             self.schedule_refresh_tray()
         except Exception as exc:
             self.show_toast(tr("toast_save_project_error", error=exc))
 
+    def _on_video_scene_changed(self, scene: Scene) -> None:
+        ann = self._video_editor.annotation_overlay.selected_annotation()
+        if ann is not None and self._active_media_mode == "video":
+            self._syncing_video_time = True
+            try:
+                s = float(ann.start_sec if ann.start_sec is not None else 0.0)
+                e = float(ann.end_sec if ann.end_sec is not None else self._video_editor._duration)
+                self._vid_start_spin.set_value(s)
+                self._vid_end_spin.set_value(e)
+            finally:
+                self._syncing_video_time = False
+        if self._current_imported is not None and self._current_imported.media_type == "video":
+            imp = self._current_imported
+            src = Path(imp.source_path)
+            if not src.exists():
+                self.show_toast(tr("imp_file_missing"))
+                return
+            copy_title = self._next_copy_title(imp.title)
+            preview = None
+            try:
+                preview = extract_video_frame(src, timestamp_sec=0.1)
+            except Exception:
+                pass
+            try:
+                new_rec = self._store.insert_video(src, preview_frame=preview, title=copy_title)
+                self._store.save_video_scene(new_rec.id, scene)
+                saved_path = save_video_to_captures_dir(
+                    self._config.resolved_captures_dir(), new_rec.title, src
+                )
+                self._current_record = new_rec
+                self._current_imported = None
+                self._video_editor._video_title = new_rec.title
+                self._btn_delete_cur.set_sensitive(True)
+                self._status_lbl.set_text(f"🎥 {new_rec.title}  •  {saved_path.name}")
+                self.schedule_refresh_tray()
+                self.show_toast(tr("toast_imported_copy_created", path=str(saved_path)))
+            except Exception as exc:
+                self.show_toast(tr("toast_save_project_error", error=exc))
+            return
+
+        if self._current_record is not None and self._current_record.media_type == "video":
+            try:
+                self._store.save_video_scene(self._current_record.id, scene)
+                self.schedule_refresh_tray()
+            except Exception as exc:
+                self.show_toast(tr("toast_save_project_error", error=exc))
+
     def _set_editor_mode_ui(self, mode: str) -> None:
-        """Show/hide image-specific chrome cleanly depending on active media ('empty' | 'image' | 'video')."""
+        """Show/hide image and video-annotation chrome cleanly ('empty' | 'image' | 'video')."""
+        self._active_media_mode = mode
         is_image = mode == "image"
-        has_rec = mode in ("image", "video")
-        self._tool_ribbon.set_visible(is_image)
-        self._sidebar.set_visible(is_image and self._sidebar_user_visible)
-        self._btn_sidebar.set_sensitive(is_image)
+        is_video_ann = mode == "video" and self._video_annotate_active
+        show_tools = is_image or is_video_ann
+        has_media = mode in ("image", "video")
+
+        self._tool_ribbon.set_visible(show_tools)
+        if "crop" in self._tool_buttons:
+            self._tool_buttons["crop"].set_visible(is_image)
+        self._sidebar.set_visible(show_tools and self._sidebar_user_visible)
+        self._effects_section.set_visible(is_image)
+        self._video_time_section.set_visible(is_video_ann)
+        self._btn_sidebar.set_sensitive(show_tools)
         self._zoom_box.set_visible(is_image)
-        self._btn_undo.set_sensitive(is_image)
-        self._btn_redo.set_sensitive(is_image)
-        self._btn_copy.set_sensitive(has_rec)
+        self._btn_undo.set_sensitive(show_tools)
+        self._btn_redo.set_sensitive(show_tools)
+        self._btn_copy.set_sensitive(has_media)
         self._btn_export.set_sensitive(is_image)
-        self._btn_delete_cur.set_sensitive(has_rec)
+        self._btn_delete_cur.set_sensitive(has_media and self._current_record is not None)
         self._media_stack.set_visible_child_name(mode)
 
     def open_record(self, rec: CaptureRecord, *, force: bool = False) -> None:
         self._view_stack.set_visible_child_name("editor")
-        if not force and self._current_record is not None and self._current_record.id == rec.id:
+        if (
+            not force
+            and self._current_imported is None
+            and self._current_record is not None
+            and self._current_record.id == rec.id
+        ):
             return
         self._video_editor.unload()
+        self._current_imported = None
+        self._copied_image_disk_path = None
+        self._video_annotate_active = False
         self._current_record = rec
         if rec.media_type == "video":
             vpath = self._store.capture_dir(rec.id) / (rec.video_filename or "recording.mp4")
+            v_scene = self._store.load_video_scene(rec.id)
             self._set_editor_mode_ui("video")
-            self._video_editor.load_video(vpath, rec.title)
+            self._video_editor.load_video(vpath, rec.title, scene=v_scene)
             self._status_lbl.set_text(f"🎥 {rec.title}  •  {vpath.name}")
         else:
             frame = self._store.load_frame(rec.id)
@@ -808,9 +1172,39 @@ class EditorWindow(Adw.ApplicationWindow):
             GLib.idle_add(self._fit_canvas)
         self.schedule_refresh_tray()
 
+    def open_imported_record(self, imp: ImportedFileRecord) -> None:
+        """Open an imported file read-only; edits create a copy in captures_dir + Library."""
+        src = Path(imp.source_path)
+        if not src.exists():
+            self.show_toast(tr("imp_file_missing"))
+            return
+        self._view_stack.set_visible_child_name("editor")
+        self._video_editor.unload()
+        self._current_record = None
+        self._copied_image_disk_path = None
+        self._video_annotate_active = False
+        self._current_imported = imp
+        if imp.media_type == "video":
+            self._set_editor_mode_ui("video")
+            self._video_editor.load_video(src, imp.title, scene=Scene())
+            self._status_lbl.set_text(f"🎥 {imp.title}  •  {src.name}")
+        else:
+            with Image.open(src) as pil_img:
+                frame = CaptureFrame.from_pil(pil_img.convert("RGBA"), source_kind="imported")
+            scene = Scene()
+            self._canvas.load_document(frame, scene)
+            self._sync_effects_controls(scene.effects)
+            self._set_editor_mode_ui("image")
+            self._status_lbl.set_text(f"📷 {imp.title}  •  {frame.width} × {frame.height} px")
+            GLib.idle_add(self._fit_canvas)
+        self.schedule_refresh_tray()
+
     def _clear_open_document(self) -> None:
         self._video_editor.unload()
         self._current_record = None
+        self._current_imported = None
+        self._copied_image_disk_path = None
+        self._video_annotate_active = False
         self._canvas.frame = None
         self._canvas.scene = Scene()
         self._set_editor_mode_ui("empty")
@@ -836,7 +1230,7 @@ class EditorWindow(Adw.ApplicationWindow):
         self.show_toast(tr("toast_deleted", title=rec.title))
 
     def _duplicate_record(self, rec: CaptureRecord) -> None:
-        copy_title = f"{rec.title} (cópia)"
+        copy_title = self._next_copy_title(rec.title)
         try:
             if rec.media_type == "video":
                 vpath = self._store.capture_dir(rec.id) / (rec.video_filename or "recording.mp4")
@@ -894,9 +1288,22 @@ class EditorWindow(Adw.ApplicationWindow):
         except Exception:
             pass
         rec = self._store.insert_video(temp_mp4, preview_frame=preview, title=title)
+        saved_path: Optional[Path] = None
+        try:
+            saved_path = save_video_to_captures_dir(
+                self._config.resolved_captures_dir(), rec.title, temp_mp4
+            )
+        except Exception:
+            pass
+        parent = temp_mp4.parent
         temp_mp4.unlink(missing_ok=True)
+        if parent.name.startswith("snaplin_"):
+            shutil.rmtree(parent, ignore_errors=True)
         self.open_record(rec)
-        self.show_toast(tr("toast_video_edited_saved"))
+        if saved_path is not None:
+            self.show_toast(tr("toast_video_copy_saved", path=str(saved_path)))
+        else:
+            self.show_toast(tr("toast_video_edited_saved"))
 
     def _prompt_rename_record(self, rec: CaptureRecord) -> None:
         dlg = Gtk.Dialog(title=tr("dlg_rename_title"), transient_for=self, modal=True)
@@ -940,39 +1347,22 @@ class EditorWindow(Adw.ApplicationWindow):
         dlg.present()
 
     def _show_tray_context_menu(self, anchor: Gtk.Widget, rec: CaptureRecord) -> None:
-        pop = Gtk.Popover()
-        pop.set_parent(anchor)
-        menu = Gtk.Box(orientation=Gtk.Orientation.VERTICAL, spacing=4)
-        menu.set_margin_top(6)
-        menu.set_margin_bottom(6)
-        menu.set_margin_start(6)
-        menu.set_margin_end(6)
-
-        def add_item(label: str, cb: Callable[[], None], destructive: bool = False) -> None:
-            b = Gtk.Button(label=label)
-            b.add_css_class("flat")
-            if destructive:
-                b.add_css_class("destructive-action")
-
-            def run(_btn):
-                pop.popdown()
-                cb()
-
-            b.connect("clicked", run)
-            menu.append(b)
-
-        add_item(tr("ctx_open_editor"), lambda: self.open_record(rec))
-        add_item(tr("ctx_copy"), lambda: self._copy_record_to_clipboard(rec))
-        add_item(tr("ctx_duplicate"), lambda: self._duplicate_record(rec))
-        add_item(tr("ctx_rename"), lambda: self._prompt_rename_record(rec))
-        add_item(
-            tr("ctx_open_folder"),
-            lambda: subprocess.Popen(["xdg-open", str(self._store.capture_dir(rec.id))]),
+        show_popover_menu(
+            anchor,
+            [
+                (tr("ctx_open_editor"), lambda: self.open_record(rec), False),
+                (tr("ctx_copy"), lambda: self._copy_record_to_clipboard(rec), False),
+                (tr("ctx_duplicate"), lambda: self._duplicate_record(rec), False),
+                (tr("ctx_rename"), lambda: self._prompt_rename_record(rec), False),
+                (
+                    tr("ctx_open_folder"),
+                    lambda: subprocess.Popen(["xdg-open", str(self._store.capture_dir(rec.id))]),
+                    False,
+                ),
+                (tr("ctx_delete_capture"), lambda: self._delete_record_by_id(rec), True),
+            ],
+            unparent_on_close=False,
         )
-        add_item(tr("ctx_delete_capture"), lambda: self._delete_record_by_id(rec), destructive=True)
-
-        pop.set_child(menu)
-        pop.popup()
 
     def schedule_refresh_tray(self) -> None:
         """Defer tray/library widget rebuild to GLib idle so active click gestures never hit freed widgets."""
@@ -1040,12 +1430,26 @@ class EditorWindow(Adw.ApplicationWindow):
         self._library_view.refresh()
 
     def _undo(self) -> None:
+        if self._active_media_mode == "video" and self._video_annotate_active:
+            overlay = self._video_editor.annotation_overlay
+            if overlay.undo_stack.undo(overlay.scene):
+                self._on_video_scene_changed(overlay.scene)
+                self._on_video_selection_changed(overlay.selected_id)
+                overlay.queue_draw()
+            return
         if self._canvas.undo_stack.undo(self._canvas.scene):
             self._sync_effects_controls(self._canvas.scene.effects)
             self._on_scene_changed()
             self._canvas.queue_draw()
 
     def _redo(self) -> None:
+        if self._active_media_mode == "video" and self._video_annotate_active:
+            overlay = self._video_editor.annotation_overlay
+            if overlay.undo_stack.redo(overlay.scene):
+                self._on_video_scene_changed(overlay.scene)
+                self._on_video_selection_changed(overlay.selected_id)
+                overlay.queue_draw()
+            return
         if self._canvas.undo_stack.redo(self._canvas.scene):
             self._sync_effects_controls(self._canvas.scene.effects)
             self._on_scene_changed()
@@ -1065,43 +1469,15 @@ class EditorWindow(Adw.ApplicationWindow):
     def _show_canvas_context_menu(self, x: float, y: float) -> None:
         if self._canvas.frame is None:
             return
-        pop = Gtk.Popover()
-        pop.set_parent(self._canvas)
-        rect = Gdk.Rectangle()
-        rect.x = int(x)
-        rect.y = int(y)
-        rect.width = 1
-        rect.height = 1
-        pop.set_pointing_to(rect)
-
-        menu = Gtk.Box(orientation=Gtk.Orientation.VERTICAL, spacing=4)
-        menu.set_margin_top(6)
-        menu.set_margin_bottom(6)
-        menu.set_margin_start(6)
-        menu.set_margin_end(6)
-
-        def add_item(label: str, cb: Callable[[], None], destructive: bool = False) -> None:
-            b = Gtk.Button(label=label)
-            b.add_css_class("flat")
-            if destructive:
-                b.add_css_class("destructive-action")
-
-            def run(_btn):
-                pop.popdown()
-                cb()
-
-            b.connect("clicked", run)
-            menu.append(b)
-
-        add_item(tr("ctx_copy_image"), self._copy_to_clipboard)
-        add_item(tr("ctx_export_image"), self._open_export_dialog)
-        add_item(tr("ctx_duplicate_capture"), self._duplicate_current_record)
+        items: list[tuple[str, Callable[[], None], bool]] = [
+            (tr("ctx_copy_image"), self._copy_to_clipboard, False),
+            (tr("ctx_export_image"), self._open_export_dialog, False),
+        ]
+        if self._current_record is not None:
+            items.append((tr("ctx_duplicate_capture"), self._duplicate_current_record, False))
         if self._canvas.selected_id is not None:
-            add_item(tr("ctx_delete_selected"), self._canvas.delete_selected, destructive=True)
-
-        pop.set_child(menu)
-        pop.connect("closed", lambda p: p.unparent())
-        pop.popup()
+            items.append((tr("ctx_delete_selected"), self._canvas.delete_selected, True))
+        show_popover_menu(self._canvas, items, pointing_to=(x, y))
 
     def _copy_record_to_clipboard(self, rec: CaptureRecord) -> None:
         if self._current_record is not None and self._current_record.id == rec.id:
@@ -1135,14 +1511,18 @@ class EditorWindow(Adw.ApplicationWindow):
             self.show_toast(tr("toast_copy_error", error=exc))
 
     def _copy_to_clipboard(self) -> None:
-        if self._current_record is None:
+        if self._current_record is None and self._current_imported is None:
             return
-        if self._current_record.media_type == "video":
-            vpath = self._store.video_path(self._current_record)
-            if not vpath.exists():
-                vpath = self._store.capture_dir(self._current_record.id) / (
-                    self._current_record.video_filename or "recording.mp4"
-                )
+        if self._active_media_mode == "video":
+            if self._current_imported is not None:
+                vpath = Path(self._current_imported.source_path)
+            else:
+                assert self._current_record is not None
+                vpath = self._store.video_path(self._current_record)
+                if not vpath.exists():
+                    vpath = self._store.capture_dir(self._current_record.id) / (
+                        self._current_record.video_filename or "recording.mp4"
+                    )
             if copy_file_to_clipboard(vpath):
                 self.show_toast(tr("toast_video_copied_paste", name=vpath.name))
             else:
@@ -1152,16 +1532,18 @@ class EditorWindow(Adw.ApplicationWindow):
         if self._canvas.frame is None:
             return
         png = encode_still(self._canvas.frame, self._canvas.scene, "png")
-        named_path = self._store.named_image_path(self._current_record.id, self._current_record.title)
-        try:
-            if named_path.name not in ("source.png", "preview.png"):
-                tmp = named_path.with_name(named_path.name + ".tmp")
-                tmp.write_bytes(png)
-                tmp.replace(named_path)
-            else:
+        named_path: Optional[Path] = None
+        if self._current_record is not None:
+            named_path = self._store.named_image_path(self._current_record.id, self._current_record.title)
+            try:
+                if named_path.name not in ("source.png", "preview.png"):
+                    tmp = named_path.with_name(named_path.name + ".tmp")
+                    tmp.write_bytes(png)
+                    tmp.replace(named_path)
+                else:
+                    named_path = None
+            except Exception:
                 named_path = None
-        except Exception:
-            named_path = None
         if copy_png_to_clipboard(png, file_path=named_path):
             self.show_toast(tr("toast_image_copied_edits"))
         else:
@@ -1182,7 +1564,12 @@ class EditorWindow(Adw.ApplicationWindow):
             if cand.exists() and cand.is_dir():
                 chooser.set_current_folder(Gio.File.new_for_path(str(cand)))
                 break
-        base_name = (self._current_record.title if self._current_record else "captura").replace("/", "-")
+        raw_title = (
+            self._current_record.title
+            if self._current_record
+            else (self._current_imported.title if self._current_imported else "captura")
+        )
+        base_name = sanitize_ascii_filename(raw_title, "captura")
         chooser.set_current_name(f"{base_name}.png")
         self._active_chooser = chooser  # Keep strong Python ref until response!
 
@@ -1201,7 +1588,7 @@ class EditorWindow(Adw.ApplicationWindow):
                     if p.suffix.lower() not in (".png", ".jpg", ".jpeg", ".gif", ".pdf"):
                         p = p.with_suffix(".png")
                     save_still(self._canvas.frame, self._canvas.scene, p)
-                    img_title = self._current_record.title if self._current_record else p.stem
+                    img_title = raw_title if (self._current_record or self._current_imported) else p.stem
                     fmt = p.suffix.lstrip(".").upper() or "PNG"
                     job_id = self._on_export_started(img_title, p, "image", fmt, 0)
                     final_b = p.stat().st_size if p.exists() else 0

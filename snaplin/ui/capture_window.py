@@ -15,9 +15,11 @@ from gi.repository import Adw, Gdk, GLib, Gtk, Pango
 
 from snaplin.branding import create_brand_icon_widget
 from snaplin.capture.base import MonitorInfo
+from snaplin.capture.window_pos import compute_hud_orientation, get_window_geometry, move_window
 from snaplin.config import AppConfig, CaptureProfile, ModeCaptureSettings
 from snaplin.i18n import tr
 from snaplin.models.capture_spec import CaptureMode, CaptureRequest, SelectionMode
+from snaplin.ui.widgets import create_action_button, create_toggle_button
 
 _DEFAULT_PROFILE_KEYS: dict[str, tuple[frozenset[str], str]] = {
     "all_in_one": (frozenset({"All-in-One", "Região Inteligente", "Smart Region"}), "profile_all_in_one"),
@@ -121,20 +123,34 @@ class CountdownWindow(Gtk.Window):
 
 
 class RecordingHudWindow(Gtk.Window):
-    """Floating compact recording control bar (Timer, Pause/Resume, Stop)."""
+    """Floating compact recording control bar (Timer, Mic toggle, Pause/Resume, Stop, Auto-Vertical)."""
 
     def __init__(
         self,
         on_pause_toggle: Callable[[bool], None],
         on_stop: Callable[[], None],
+        *,
+        initial_mic_enabled: bool = True,
+        mic_available: bool = True,
+        on_mic_toggle: Optional[Callable[[bool], None]] = None,
+        monitors: Optional[list[MonitorInfo]] = None,
+        session_kind: str = "x11",
     ) -> None:
         super().__init__(title=tr("window_title_recording"))
         self.set_resizable(False)
-        self.set_default_size(310, 56)
+        self.set_default_size(340, 56)
         self._on_pause_toggle = on_pause_toggle
         self._on_stop = on_stop
+        self._on_mic_toggle = on_mic_toggle
+        self._monitors: list[MonitorInfo] = list(monitors or [])
+        self._session_kind = session_kind
         self._stopped = False
         self._paused = False
+        self._mic_available = bool(mic_available)
+        self._mic_enabled = bool(initial_mic_enabled and mic_available)
+        self._syncing_mic = False
+        self._orientation = "horizontal"
+        self._dock_side: Optional[str] = None
         self._elapsed_sec = 0.0
         self._last_tick = time.monotonic()
 
@@ -146,22 +162,142 @@ class RecordingHudWindow(Gtk.Window):
         box.set_margin_bottom(6)
         box.set_margin_start(10)
         box.set_margin_end(10)
+        self._box = box
 
         self._dot = Gtk.Label(label=tr("hud_rec"))
         self._dot.add_css_class("rec-dot")
         self._timer_lbl = Gtk.Label(label="00:00")
         self._timer_lbl.set_width_chars(6)
 
-        self._pause_btn = Gtk.Button(label=tr("hud_pause"))
-        self._pause_btn.connect("clicked", self._toggle_pause)
-        self._stop_btn = Gtk.Button(label=tr("hud_stop"))
-        self._stop_btn.add_css_class("destructive-action")
-        self._stop_btn.connect("clicked", self._handle_stop)
+        self._mic_btn = create_toggle_button(
+            "🎙" if self._mic_enabled else "🔇",
+            active=self._mic_enabled,
+            sensitive=self._mic_available,
+            on_toggled=self._handle_mic_toggled,
+        )
+        self._sync_mic_button_ui()
 
-        for w in (self._dot, self._timer_lbl, self._pause_btn, self._stop_btn):
+        self._pause_btn = create_action_button(
+            tr("hud_pause"),
+            on_clicked=self._toggle_pause,
+        )
+        self._stop_btn = create_action_button(
+            tr("hud_stop"),
+            css_classes=("destructive-action",),
+            on_clicked=self._handle_stop,
+        )
+        self._orient_btn = create_action_button(
+            "⇅",
+            tooltip=tr("hud_toggle_orientation"),
+            css_classes=("flat",),
+            on_clicked=self._manual_toggle_orientation,
+        )
+        self._orient_btn.set_visible(self._session_kind == "wayland" or not self._monitors)
+
+        for w in (self._dot, self._timer_lbl, self._mic_btn, self._pause_btn, self._stop_btn, self._orient_btn):
             box.append(w)
         self.set_child(box)
         self._timer_id = GLib.timeout_add(250, self._tick)
+
+    def _sync_mic_button_ui(self) -> None:
+        self._mic_btn.remove_css_class("hud-mic-active")
+        self._mic_btn.remove_css_class("hud-mic-muted")
+        if not self._mic_available:
+            self._mic_btn.set_label("🔇")
+            self._mic_btn.set_tooltip_text(tr("hud_mic_unavailable"))
+            self._mic_btn.add_css_class("hud-mic-muted")
+            return
+        if self._mic_enabled:
+            self._mic_btn.set_label("🎙")
+            self._mic_btn.set_tooltip_text(tr("hud_mic_on"))
+            self._mic_btn.add_css_class("hud-mic-active")
+        else:
+            self._mic_btn.set_label("🔇")
+            self._mic_btn.set_tooltip_text(tr("hud_mic_off"))
+            self._mic_btn.add_css_class("hud-mic-muted")
+
+    def _handle_mic_toggled(self, btn: Gtk.ToggleButton) -> None:
+        if self._syncing_mic or not self._mic_available or self._stopped:
+            return
+        self._mic_enabled = bool(btn.get_active())
+        self._sync_mic_button_ui()
+        if self._on_mic_toggle is not None:
+            self._on_mic_toggle(self._mic_enabled)
+
+    def set_mic_enabled(self, enabled: bool) -> None:
+        if not self._mic_available or self._stopped:
+            return
+        self._mic_enabled = bool(enabled)
+        self._syncing_mic = True
+        try:
+            self._mic_btn.set_active(self._mic_enabled)
+        finally:
+            self._syncing_mic = False
+        self._sync_mic_button_ui()
+        if self._on_mic_toggle is not None:
+            self._on_mic_toggle(self._mic_enabled)
+
+    def _sync_hud_labels(self) -> None:
+        if self._orientation == "vertical":
+            self._dot.set_text("❚❚" if self._paused else "●")
+            self._pause_btn.set_label("▶" if self._paused else "❚❚")
+            self._pause_btn.set_tooltip_text(tr("hud_resume") if self._paused else tr("hud_pause"))
+            self._stop_btn.set_label("■")
+            self._stop_btn.set_tooltip_text(tr("hud_stop"))
+            self._orient_btn.set_label("⇄")
+        else:
+            self._dot.set_text(tr("hud_paused") if self._paused else tr("hud_rec"))
+            self._pause_btn.set_label(tr("hud_resume") if self._paused else tr("hud_pause"))
+            self._pause_btn.set_tooltip_text(tr("hud_resume") if self._paused else tr("hud_pause"))
+            self._stop_btn.set_label(tr("hud_stop"))
+            self._stop_btn.set_tooltip_text(tr("hud_stop"))
+            self._orient_btn.set_label("⇅")
+
+    def _manual_toggle_orientation(self, _btn) -> None:
+        new_orient = "vertical" if self._orientation == "horizontal" else "horizontal"
+        self._apply_orientation(new_orient, None)
+
+    def _apply_orientation(
+        self,
+        orientation: str,
+        dock_side: Optional[str],
+        *,
+        geom: Optional[tuple[int, int, int, int]] = None,
+    ) -> None:
+        if orientation == self._orientation and dock_side == self._dock_side:
+            return
+        self._orientation = orientation
+        self._dock_side = dock_side
+        is_vert = orientation == "vertical"
+        self._box.set_orientation(Gtk.Orientation.VERTICAL if is_vert else Gtk.Orientation.HORIZONTAL)
+        self._box.set_spacing(6 if is_vert else 10)
+        if is_vert:
+            self._box.add_css_class("recording-hud-vertical")
+        else:
+            self._box.remove_css_class("recording-hud-vertical")
+        self._sync_hud_labels()
+        self.set_default_size(1, 1)
+        self.queue_resize()
+
+        if is_vert and dock_side == "right" and geom is not None and self._monitors:
+            cx = geom[0] + geom[2] / 2.0
+            cy = geom[1] + geom[3] / 2.0
+            target_mon = self._monitors[0]
+            for m in self._monitors:
+                if m.rect.x <= cx <= m.rect.x + m.rect.width and m.rect.y <= cy <= m.rect.y + m.rect.height:
+                    target_mon = m
+                    break
+            mon_right = target_mon.rect.x + target_mon.rect.width
+
+            def _snap_right() -> bool:
+                if self._stopped or self._orientation != "vertical":
+                    return False
+                g_now = get_window_geometry(self)
+                if g_now is not None:
+                    move_window(self, max(target_mon.rect.x, mon_right - g_now[2]), g_now[1])
+                return False
+
+            GLib.timeout_add(35, _snap_right)
 
     def _tick(self) -> bool:
         now = time.monotonic()
@@ -170,12 +306,34 @@ class RecordingHudWindow(Gtk.Window):
         self._last_tick = now
         total = int(self._elapsed_sec)
         self._timer_lbl.set_text(f"{total // 60:02d}:{total % 60:02d}")
+
+        if not self._stopped and self._session_kind == "x11" and self._monitors:
+            geom = get_window_geometry(self)
+            if geom is not None:
+                orient, side = compute_hud_orientation(
+                    geom[0],
+                    geom[1],
+                    geom[2],
+                    geom[3],
+                    self._monitors,
+                    current_orientation=self._orientation,
+                )
+                if orient != self._orientation or side != self._dock_side:
+                    self._apply_orientation(orient, side, geom=geom)
         return True
 
+    def toggle_pause(self) -> None:
+        if not self._stopped:
+            self._toggle_pause(self._pause_btn)
+
+    def request_stop(self) -> None:
+        self._finish_stop(close_window=True)
+
     def _toggle_pause(self, _btn) -> None:
+        if self._stopped:
+            return
         self._paused = not self._paused
-        self._pause_btn.set_label(tr("hud_resume") if self._paused else tr("hud_pause"))
-        self._dot.set_text(tr("hud_paused") if self._paused else tr("hud_rec"))
+        self._sync_hud_labels()
         self._on_pause_toggle(self._paused)
 
     def _fire_stop(self) -> bool:
@@ -186,8 +344,10 @@ class RecordingHudWindow(Gtk.Window):
         if self._stopped:
             return
         self._stopped = True
+        self._mic_btn.set_sensitive(False)
         self._pause_btn.set_sensitive(False)
         self._stop_btn.set_sensitive(False)
+        self._orient_btn.set_sensitive(False)
         if self._timer_id:
             GLib.source_remove(self._timer_id)
             self._timer_id = 0

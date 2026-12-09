@@ -441,6 +441,74 @@ def prepare_base_image(frame: CaptureFrame, scene: Scene) -> Image.Image:
     return apply_image_effects(pil, scene.effects)
 
 
+def _draw_selection_handles(cr: cairo.Context, ann: Annotation) -> None:
+    x1, y1, x2, y2 = ann.bounding_box()
+    cr.save()
+    cr.set_source_rgba(0.16, 0.56, 1.0, 0.95)
+    cr.set_line_width(1.8)
+    cr.set_dash([5, 3])
+    cr.rectangle(x1, y1, max(4.0, x2 - x1), max(4.0, y2 - y1))
+    cr.stroke()
+    cr.set_dash([])
+    for hx, hy in ((x1, y1), (x2, y1), (x1, y2), (x2, y2)):
+        cr.set_source_rgba(1, 1, 1, 1)
+        cr.rectangle(hx - 4, hy - 4, 8, 8)
+        cr.fill_preserve()
+        cr.set_source_rgba(0.16, 0.56, 1.0, 1)
+        cr.set_line_width(1.4)
+        cr.stroke()
+    cr.restore()
+
+
+def render_annotations_overlay_to_surface(
+    width: int,
+    height: int,
+    annotations: list[Annotation],
+    *,
+    base_pil: Optional[Image.Image] = None,
+    selected_id: Optional[int] = None,
+    preview_annotation: Optional[Annotation] = None,
+) -> cairo.ImageSurface:
+    """Render annotations onto a transparent ARGB32 surface at native (width, height) resolution."""
+    w = max(1, int(width))
+    h = max(1, int(height))
+    surface = cairo.ImageSurface(cairo.FORMAT_ARGB32, w, h)
+    cr = cairo.Context(surface)
+    effective_base = base_pil if base_pil is not None else Image.new("RGBA", (w, h), (0, 0, 0, 0))
+
+    selected_ann: Optional[Annotation] = None
+    for ann in annotations:
+        draw_annotation(cr, ann, effective_base)
+        if selected_id is not None and ann.id == selected_id:
+            selected_ann = ann
+    if preview_annotation is not None:
+        draw_annotation(cr, preview_annotation, effective_base)
+    if selected_ann is not None:
+        _draw_selection_handles(cr, selected_ann)
+    return surface
+
+
+def render_annotations_overlay_to_pil(
+    width: int,
+    height: int,
+    annotations: list[Annotation],
+    *,
+    base_pil: Optional[Image.Image] = None,
+    selected_id: Optional[int] = None,
+    preview_annotation: Optional[Annotation] = None,
+) -> Image.Image:
+    """Render annotations onto a transparent PIL RGBA image at native (width, height) resolution."""
+    surface = render_annotations_overlay_to_surface(
+        width,
+        height,
+        annotations,
+        base_pil=base_pil,
+        selected_id=selected_id,
+        preview_annotation=preview_annotation,
+    )
+    return _cairo_surface_to_pil(surface)
+
+
 def render_scene_to_surface(
     frame: CaptureFrame,
     scene: Scene,
@@ -468,22 +536,7 @@ def render_scene_to_surface(
     if selected_id is not None:
         try:
             sel = scene.get(selected_id)
-            x1, y1, x2, y2 = sel.bounding_box()
-            cr.save()
-            cr.set_source_rgba(0.16, 0.56, 1.0, 0.95)
-            cr.set_line_width(1.8)
-            cr.set_dash([5, 3])
-            cr.rectangle(x1, y1, max(4.0, x2 - x1), max(4.0, y2 - y1))
-            cr.stroke()
-            cr.set_dash([])
-            for hx, hy in ((x1, y1), (x2, y1), (x1, y2), (x2, y2)):
-                cr.set_source_rgba(1, 1, 1, 1)
-                cr.rectangle(hx - 4, hy - 4, 8, 8)
-                cr.fill_preserve()
-                cr.set_source_rgba(0.16, 0.56, 1.0, 1)
-                cr.set_line_width(1.4)
-                cr.stroke()
-            cr.restore()
+            _draw_selection_handles(cr, sel)
         except KeyError:
             pass
 

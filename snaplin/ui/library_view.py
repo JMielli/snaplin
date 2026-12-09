@@ -18,6 +18,18 @@ from snaplin.library.store import (
     LibraryStore,
     group_records_by_date,
 )
+from snaplin.ui.widgets import (
+    MEDIA_ZOOM_LEVELS,
+    attach_ctrl_scroll_zoom,
+    build_item_zoom_controls,
+    build_media_filter_buttons,
+    build_view_mode_buttons,
+    clamp_media_zoom,
+    compute_grid_card_metrics,
+    compute_list_row_metrics,
+    format_media_zoom_pct,
+    step_media_zoom,
+)
 
 _SORT_OPTIONS: tuple[tuple[str, str], ...] = (
     ("created", "lib_sort_created"),
@@ -85,51 +97,34 @@ class LibraryView(Gtk.Box):
             if config and config.library_view_mode in ("grid", "list")
             else "grid"
         )
+        self._zoom: float = clamp_media_zoom(config.library_zoom) if config else 1.0
         self._syncing_controls = True
 
-        # --- Row 1: Search + Media Type Filter + Grid/List View Mode ---
+        # --- Row 1: Search + Media Type Filter + Grid/List View Mode + Item Zoom ---
         bar = Gtk.Box(orientation=Gtk.Orientation.HORIZONTAL, spacing=8)
         self._search = Gtk.SearchEntry(placeholder_text=tr("lib_search_placeholder"))
         self._search.set_hexpand(True)
         self._search.connect("search-changed", lambda _e: self.refresh())
         bar.append(self._search)
 
-        media_box = Gtk.Box(orientation=Gtk.Orientation.HORIZONTAL, spacing=0)
-        media_box.add_css_class("linked")
-        first_media_tb: Optional[Gtk.ToggleButton] = None
-        for label, mtype in (
-            (tr("lib_filter_all"), None),
-            (tr("lib_filter_images"), "image"),
-            (tr("lib_filter_videos"), "video"),
-        ):
-            tb = Gtk.ToggleButton(label=label)
-            if first_media_tb is None:
-                first_media_tb = tb
-                tb.set_active(True)
-            else:
-                tb.set_group(first_media_tb)
-            tb.connect("toggled", self._on_media_filter_toggled, mtype)
-            media_box.append(tb)
+        media_box, _ = build_media_filter_buttons(self._on_media_filter_changed)
         bar.append(media_box)
 
-        view_box = Gtk.Box(orientation=Gtk.Orientation.HORIZONTAL, spacing=0)
-        view_box.add_css_class("linked")
-        self._btn_grid = Gtk.ToggleButton()
-        self._btn_grid.set_child(Gtk.Image.new_from_icon_name("view-grid-symbolic"))
-        self._btn_grid.set_tooltip_text(tr("lib_view_grid_tooltip"))
-        self._btn_grid.set_active(self._view_mode == "grid")
-        self._btn_grid.connect("toggled", self._on_view_mode_toggled, "grid")
-
-        self._btn_list = Gtk.ToggleButton()
-        self._btn_list.set_group(self._btn_grid)
-        self._btn_list.set_child(Gtk.Image.new_from_icon_name("view-list-symbolic"))
-        self._btn_list.set_tooltip_text(tr("lib_view_list_tooltip"))
-        self._btn_list.set_active(self._view_mode == "list")
-        self._btn_list.connect("toggled", self._on_view_mode_toggled, "list")
-
-        view_box.append(self._btn_grid)
-        view_box.append(self._btn_list)
+        view_box, self._btn_grid, self._btn_list = build_view_mode_buttons(
+            self._view_mode, self._on_view_mode_changed
+        )
         bar.append(view_box)
+
+        zoom_box, self._btn_zoom_out, self._btn_zoom_reset, self._btn_zoom_in = (
+            build_item_zoom_controls(
+                self._zoom,
+                on_zoom_out=lambda: self.step_zoom(-1),
+                on_zoom_reset=lambda: self.set_zoom(1.0),
+                on_zoom_in=lambda: self.step_zoom(1),
+            )
+        )
+        bar.append(zoom_box)
+        self._sync_zoom_buttons()
         self.append(bar)
 
         # --- Row 2: Sort & Group Controls ---
@@ -177,6 +172,7 @@ class LibraryView(Gtk.Box):
         scroll = Gtk.ScrolledWindow()
         scroll.set_hexpand(True)
         scroll.set_vexpand(True)
+        attach_ctrl_scroll_zoom(scroll, self.step_zoom)
         self._content_box = Gtk.Box(orientation=Gtk.Orientation.VERTICAL, spacing=14)
         self._content_box.set_margin_top(4)
         self._content_box.set_margin_bottom(8)
@@ -197,7 +193,25 @@ class LibraryView(Gtk.Box):
         self._config.library_sort_desc = self._sort_desc
         self._config.library_group_by = self._group_by
         self._config.library_view_mode = self._view_mode
+        self._config.library_zoom = self._zoom
         self._config.save()
+
+    def _sync_zoom_buttons(self) -> None:
+        self._btn_zoom_reset.set_label(format_media_zoom_pct(self._zoom))
+        self._btn_zoom_out.set_sensitive(self._zoom > MEDIA_ZOOM_LEVELS[0] + 1e-4)
+        self._btn_zoom_in.set_sensitive(self._zoom < MEDIA_ZOOM_LEVELS[-1] - 1e-4)
+
+    def set_zoom(self, zoom: float) -> None:
+        new_zoom = clamp_media_zoom(zoom)
+        if abs(new_zoom - self._zoom) < 1e-4:
+            return
+        self._zoom = new_zoom
+        self._sync_zoom_buttons()
+        self._save_preferences()
+        self.refresh()
+
+    def step_zoom(self, direction: int) -> None:
+        self.set_zoom(step_media_zoom(self._zoom, direction))
 
     def _sync_sort_dir_button(self) -> None:
         if self._sort_desc:
@@ -207,14 +221,14 @@ class LibraryView(Gtk.Box):
             self._sort_dir_btn.set_label("↑")
             self._sort_dir_btn.set_tooltip_text(tr("lib_sort_dir_asc_tooltip"))
 
-    def _on_media_filter_toggled(self, btn: Gtk.ToggleButton, mtype: Optional[str]) -> None:
-        if self._syncing_controls or not btn.get_active():
+    def _on_media_filter_changed(self, mtype: Optional[str]) -> None:
+        if self._syncing_controls:
             return
         self._filter_media = mtype
         self.refresh()
 
-    def _on_view_mode_toggled(self, btn: Gtk.ToggleButton, mode: str) -> None:
-        if self._syncing_controls or not btn.get_active():
+    def _on_view_mode_changed(self, mode: str) -> None:
+        if self._syncing_controls or mode == self._view_mode:
             return
         self._view_mode = mode
         self._save_preferences()
@@ -276,24 +290,31 @@ class LibraryView(Gtk.Box):
             descending=self._sort_desc,
         )
 
+        grid_metrics = compute_grid_card_metrics(
+            self._zoom, base_card_w=210, base_thumb_w=196, base_thumb_h=110, footer_h=85
+        )
+        list_metrics = compute_list_row_metrics(self._zoom)
+
         for day, items in groups:
             if day is not None:
                 self._content_box.append(self._build_group_header(day, len(items)))
             if self._view_mode == "list":
-                list_box = Gtk.Box(orientation=Gtk.Orientation.VERTICAL, spacing=6)
+                list_box = Gtk.Box(
+                    orientation=Gtk.Orientation.VERTICAL, spacing=list_metrics["list_spacing"]
+                )
                 for rec in items:
-                    list_box.append(self._build_list_row(rec))
+                    list_box.append(self._build_list_row(rec, list_metrics))
                 self._content_box.append(list_box)
             else:
                 flow = Gtk.FlowBox()
                 flow.set_valign(Gtk.Align.START)
-                flow.set_max_children_per_line(6)
-                flow.set_min_children_per_line(2)
-                flow.set_column_spacing(12)
-                flow.set_row_spacing(12)
+                flow.set_max_children_per_line(grid_metrics["max_per_line"])
+                flow.set_min_children_per_line(1)
+                flow.set_column_spacing(grid_metrics["spacing"])
+                flow.set_row_spacing(grid_metrics["spacing"])
                 flow.set_selection_mode(Gtk.SelectionMode.NONE)
                 for rec in items:
-                    flow.append(self._build_grid_card(rec))
+                    flow.append(self._build_grid_card(rec, grid_metrics))
                 self._content_box.append(flow)
 
     def _build_group_header(self, day: date, count: int) -> Gtk.Widget:
@@ -337,9 +358,9 @@ class LibraryView(Gtk.Box):
             parts.append(", ".join(rec.tags))
         return "  •  ".join(parts)
 
-    def _build_grid_card(self, rec: CaptureRecord) -> Gtk.Widget:
+    def _build_grid_card(self, rec: CaptureRecord, metrics: dict[str, int]) -> Gtk.Widget:
         card = Gtk.Box(orientation=Gtk.Orientation.VERTICAL, spacing=6)
-        card.set_size_request(210, 195)
+        card.set_size_request(metrics["card_w"], metrics["card_h"])
         card.add_css_class("card")
         card.set_margin_top(4)
         card.set_margin_bottom(4)
@@ -349,7 +370,7 @@ class LibraryView(Gtk.Box):
         preview_file = self._store.preview_path(rec.id)
         if preview_file.exists():
             pic = Gtk.Picture.new_for_filename(str(preview_file))
-            pic.set_size_request(196, 110)
+            pic.set_size_request(metrics["thumb_w"], metrics["thumb_h"])
             pic.set_can_shrink(True)
             open_btn = Gtk.Button()
             open_btn.add_css_class("flat")
@@ -358,7 +379,7 @@ class LibraryView(Gtk.Box):
             open_btn = Gtk.Button(
                 label=tr("lib_video_badge") if rec.media_type == "video" else tr("lib_image_badge")
             )
-            open_btn.set_size_request(196, 110)
+            open_btn.set_size_request(metrics["thumb_w"], metrics["thumb_h"])
         open_btn.connect("clicked", lambda _b, r=rec: self._on_open_record(r))
         card.append(open_btn)
 
@@ -399,22 +420,22 @@ class LibraryView(Gtk.Box):
         card.append(actions)
         return card
 
-    def _build_list_row(self, rec: CaptureRecord) -> Gtk.Widget:
-        row = Gtk.Box(orientation=Gtk.Orientation.HORIZONTAL, spacing=12)
+    def _build_list_row(self, rec: CaptureRecord, metrics: dict[str, int]) -> Gtk.Widget:
+        row = Gtk.Box(orientation=Gtk.Orientation.HORIZONTAL, spacing=metrics["row_spacing"])
         row.add_css_class("card")
         row.add_css_class("library-list-row")
 
         preview_file = self._store.preview_path(rec.id)
         if preview_file.exists():
             pic = Gtk.Picture.new_for_filename(str(preview_file))
-            pic.set_size_request(88, 52)
+            pic.set_size_request(metrics["thumb_w"], metrics["thumb_h"])
             pic.set_can_shrink(True)
             thumb_btn = Gtk.Button()
             thumb_btn.add_css_class("flat")
             thumb_btn.set_child(pic)
         else:
             thumb_btn = Gtk.Button(label="🎥" if rec.media_type == "video" else "📷")
-            thumb_btn.set_size_request(88, 52)
+            thumb_btn.set_size_request(metrics["thumb_w"], metrics["thumb_h"])
         thumb_btn.connect("clicked", lambda _b, r=rec: self._on_open_record(r))
         row.append(thumb_btn)
 

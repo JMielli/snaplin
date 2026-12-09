@@ -19,6 +19,8 @@ CAPTURE_ACTION_IDS: tuple[str, ...] = (
     "image_scrolling",
     "video_region",
     "video_fullscreen",
+    "recording_pause",
+    "recording_stop",
 )
 
 
@@ -31,6 +33,8 @@ def default_shortcuts() -> dict[str, str]:
         "image_scrolling": "Ctrl+Shift+4",
         "video_region": "Ctrl+Shift+5",
         "video_fullscreen": "Ctrl+Shift+6",
+        "recording_pause": "Ctrl+Shift+P",
+        "recording_stop": "Ctrl+Shift+E",
     }
 
 
@@ -260,11 +264,15 @@ class AppConfig:
     screencast_restore_token: str = ""
     editor_sidebar_width: int = 280
     editor_tray_height: int = 112
+    video_timeline_height: int = 156
     editor_sidebar_visible: bool = True
     library_sort_by: str = "created"  # created | updated | name
     library_sort_desc: bool = True
     library_group_by: str = "none"  # none | created | updated
     library_view_mode: str = "grid"  # grid | list
+    library_zoom: float = 1.0
+    imported_view_mode: str = "grid"  # grid | list
+    imported_zoom: float = 1.0
     profiles: list[CaptureProfile] = field(default_factory=default_profiles)
     mode_settings: dict[str, ModeCaptureSettings] = field(default_factory=default_mode_settings)
 

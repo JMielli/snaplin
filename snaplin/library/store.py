@@ -20,8 +20,16 @@ from snaplin.config import xdg_data_dir
 from snaplin.editor.renderer import render_scene_to_pil
 from snaplin.models.frame import CaptureFrame
 from snaplin.models.scene import Scene
+from snaplin.system import default_capture_title, sanitize_ascii_filename
 
-SCHEMA_VERSION = 2
+SCHEMA_VERSION = 3
+
+SUPPORTED_IMAGE_EXTS: frozenset[str] = frozenset(
+    {".png", ".jpg", ".jpeg", ".webp", ".bmp", ".gif", ".tif", ".tiff"}
+)
+SUPPORTED_VIDEO_EXTS: frozenset[str] = frozenset(
+    {".mp4", ".mkv", ".webm", ".mov", ".avi", ".m4v"}
+)
 
 
 class StoreError(RuntimeError):
@@ -41,18 +49,24 @@ class CaptureRecord:
     updated_unix: int = 0
 
 
+@dataclass(frozen=True)
+class ImportedFileRecord:
+    id: int
+    source_path: str
+    title: str
+    media_type: str  # image | video
+    imported_unix: int
+    width: int = 0
+    height: int = 0
+
+
 def _escape_like(term: str) -> str:
     return term.replace("\\", "\\\\").replace("%", "\\%").replace("_", "\\_")
 
 
-_UNSAFE_FNAME_RE = re.compile(r'[\\/:*?"<>|\x00-\x1f]+')
-
-
 def sanitize_filename(title: str, fallback: str = "captura") -> str:
-    """Turn a Library title into a clean, cross-platform filename stem matching the title."""
-    cleaned = _UNSAFE_FNAME_RE.sub("-", (title or "").strip())
-    cleaned = re.sub(r"\s+", " ", cleaned).strip(" .")
-    return cleaned or fallback
+    """Turn a Library title into a clean ASCII filename stem without accents or spaces."""
+    return sanitize_ascii_filename(title, fallback=fallback)
 
 
 def _pil_to_png_bytes(img: Image.Image) -> bytes:
@@ -128,6 +142,12 @@ class LibraryStore:
             os.chmod(self.captures_root, 0o700)
         except OSError:
             pass
+        self.imported_previews_root = self.root / "imported_previews"
+        self.imported_previews_root.mkdir(mode=0o700, parents=True, exist_ok=True)
+        try:
+            os.chmod(self.imported_previews_root, 0o700)
+        except OSError:
+            pass
         self.db_path = self.root / "library.sqlite"
         self._conn = sqlite3.connect(str(self.db_path))
         self._conn.row_factory = sqlite3.Row
@@ -167,6 +187,26 @@ class LibraryStore:
         vname = rec.video_filename or f"{sanitize_filename(rec.title, 'video')}.mp4"
         return self.capture_dir(rec.id) / vname
 
+    def imported_preview_path(self, import_id: int) -> Path:
+        return self.imported_previews_root / f"{import_id}.png"
+
+    def _create_imported_files_table(self, cur: sqlite3.Cursor) -> None:
+        cur.executescript(
+            """
+            CREATE TABLE IF NOT EXISTS imported_files (
+                id INTEGER PRIMARY KEY AUTOINCREMENT,
+                source_path TEXT NOT NULL UNIQUE,
+                title TEXT NOT NULL,
+                title_folded TEXT NOT NULL,
+                media_type TEXT NOT NULL CHECK (media_type IN ('image', 'video')),
+                imported_unix INTEGER NOT NULL,
+                width INTEGER NOT NULL DEFAULT 0,
+                height INTEGER NOT NULL DEFAULT 0
+            );
+            CREATE INDEX IF NOT EXISTS idx_imported_unix ON imported_files (imported_unix DESC);
+            """
+        )
+
     def _init_schema(self) -> None:
         cur = self._conn.cursor()
         uv = cur.execute("PRAGMA user_version").fetchone()[0]
@@ -177,7 +217,7 @@ class LibraryStore:
         if uv == 0 and "captures" not in tables:
             cur.executescript(
                 """
-                PRAGMA user_version = 2;
+                PRAGMA user_version = 3;
                 CREATE TABLE captures (
                     id INTEGER PRIMARY KEY AUTOINCREMENT,
                     title TEXT NOT NULL,
@@ -196,6 +236,7 @@ class LibraryStore:
                 CREATE INDEX idx_captures_title ON captures (title_folded);
                 """
             )
+            self._create_imported_files_table(cur)
             self._conn.commit()
         elif uv == 1 and "captures" in tables:
             cols = {r["name"] for r in cur.execute("PRAGMA table_info(captures)").fetchall()}
@@ -203,7 +244,12 @@ class LibraryStore:
                 cur.execute("ALTER TABLE captures ADD COLUMN updated_unix INTEGER NOT NULL DEFAULT 0")
             cur.execute("UPDATE captures SET updated_unix = created_unix WHERE updated_unix = 0")
             cur.execute("CREATE INDEX IF NOT EXISTS idx_captures_updated ON captures (updated_unix DESC)")
-            cur.execute("PRAGMA user_version = 2")
+            self._create_imported_files_table(cur)
+            cur.execute("PRAGMA user_version = 3")
+            self._conn.commit()
+        elif uv == 2 and "captures" in tables:
+            self._create_imported_files_table(cur)
+            cur.execute("PRAGMA user_version = 3")
             self._conn.commit()
         elif uv != SCHEMA_VERSION:
             raise StoreError(
@@ -254,7 +300,7 @@ class LibraryStore:
         tags: Optional[list[str]] = None,
     ) -> CaptureRecord:
         now = int(time.time())
-        final_title = title or datetime.fromtimestamp(now).strftime("Captura %Y-%m-%d %H-%M-%S")
+        final_title = title or default_capture_title("image", now)
         final_scene = scene or Scene()
         tags_list = [t.strip() for t in (tags or []) if t.strip()]
 
@@ -306,7 +352,7 @@ class LibraryStore:
         tags: Optional[list[str]] = None,
     ) -> CaptureRecord:
         now = int(time.time())
-        final_title = title or datetime.fromtimestamp(now).strftime("Vídeo %Y-%m-%d %H-%M-%S")
+        final_title = title or default_capture_title("video", now)
         tags_list = [t.strip() for t in (tags or []) if t.strip()]
         w = preview_frame.width if preview_frame else 0
         h = preview_frame.height if preview_frame else 0
@@ -405,6 +451,169 @@ class LibraryStore:
             (int(time.time()), capture_id),
         )
         self._conn.commit()
+
+    def all_titles(self) -> set[str]:
+        """Return all ready capture titles for collision-free copy naming."""
+        rows = self._conn.execute("SELECT title FROM captures WHERE state = 'ready'").fetchall()
+        return {str(r["title"]) for r in rows}
+
+    def save_video_scene(self, capture_id: int, scene: Scene) -> None:
+        """Persist non-destructive video annotations to captures/<id>/project.json."""
+        self.get(capture_id)
+        proj_bytes = json.dumps(scene.to_dict(), indent=2, ensure_ascii=False).encode("utf-8")
+        _atomic_write_bytes(self.project_path(capture_id), proj_bytes)
+        self._conn.execute(
+            "UPDATE captures SET updated_unix = ? WHERE id = ?",
+            (int(time.time()), capture_id),
+        )
+        self._conn.commit()
+
+    def load_video_scene(self, capture_id: int) -> Scene:
+        """Load non-destructive video annotations if present, or return an empty Scene."""
+        self.get(capture_id)
+        ppath = self.project_path(capture_id)
+        if not ppath.exists():
+            return Scene()
+        raw = json.loads(ppath.read_text(encoding="utf-8"))
+        return Scene.from_dict(raw)
+
+    @staticmethod
+    def _row_to_imported_record(row: sqlite3.Row) -> ImportedFileRecord:
+        return ImportedFileRecord(
+            id=int(row["id"]),
+            source_path=str(row["source_path"]),
+            title=str(row["title"]),
+            media_type=str(row["media_type"]),
+            imported_unix=int(row["imported_unix"]),
+            width=int(row["width"]),
+            height=int(row["height"]),
+        )
+
+    def _classify_import_path(self, path: Path) -> str:
+        ext = path.suffix.lower()
+        if ext in SUPPORTED_IMAGE_EXTS:
+            return "image"
+        if ext in SUPPORTED_VIDEO_EXTS:
+            return "video"
+        raise ValueError(f"Formato de arquivo não suportado para importação: {path.name}")
+
+    def import_file(self, path: Path) -> ImportedFileRecord:
+        """Register an external image or video file in imported_files without altering the original."""
+        resolved = Path(path).expanduser().resolve()
+        if not resolved.is_file():
+            raise FileNotFoundError(f"Arquivo não encontrado: {resolved}")
+        media_type = self._classify_import_path(resolved)
+        now = int(time.time())
+        title = resolved.stem or "arquivo"
+
+        existing = self._conn.execute(
+            "SELECT * FROM imported_files WHERE source_path = ?",
+            (str(resolved),),
+        ).fetchone()
+        if existing is not None:
+            iid = int(existing["id"])
+            self._conn.execute(
+                "UPDATE imported_files SET imported_unix = ? WHERE id = ?",
+                (now, iid),
+            )
+            self._conn.commit()
+            return self.get_imported(iid)
+
+        w, h = 0, 0
+        thumb_bytes: Optional[bytes] = None
+        if media_type == "image":
+            with Image.open(resolved) as pil_img:
+                rgba = pil_img.convert("RGBA")
+                w, h = rgba.width, rgba.height
+                thumb_bytes = _make_preview_png(rgba)
+        else:
+            try:
+                from snaplin.video.recorder import extract_video_frame, probe_video_info
+
+                vinfo = probe_video_info(resolved)
+                w, h = vinfo.width, vinfo.height
+                frame = extract_video_frame(resolved, timestamp_sec=0.1)
+                if w == 0 or h == 0:
+                    w, h = frame.width, frame.height
+                thumb_bytes = _make_preview_png(frame.to_pil())
+            except Exception:
+                pass
+
+        cur = self._conn.execute(
+            """
+            INSERT INTO imported_files (source_path, title, title_folded, media_type, imported_unix, width, height)
+            VALUES (?, ?, ?, ?, ?, ?, ?)
+            """,
+            (str(resolved), title, title.lower(), media_type, now, w, h),
+        )
+        iid = int(cur.lastrowid)
+        self._conn.commit()
+        if thumb_bytes is not None:
+            try:
+                _atomic_write_bytes(self.imported_preview_path(iid), thumb_bytes)
+            except Exception:
+                pass
+        return self.get_imported(iid)
+
+    def import_folder(self, folder: Path) -> list[ImportedFileRecord]:
+        """Import all supported image/video files directly inside folder (non-recursive)."""
+        resolved_dir = Path(folder).expanduser().resolve()
+        if not resolved_dir.is_dir():
+            raise NotADirectoryError(f"Pasta inválida: {resolved_dir}")
+        supported = SUPPORTED_IMAGE_EXTS | SUPPORTED_VIDEO_EXTS
+        imported: list[ImportedFileRecord] = []
+        for entry in sorted(resolved_dir.iterdir(), key=lambda p: p.name.casefold()):
+            if not entry.is_file() or entry.suffix.lower() not in supported:
+                continue
+            try:
+                imported.append(self.import_file(entry))
+            except Exception:
+                continue
+        return imported
+
+    def get_imported(self, import_id: int) -> ImportedFileRecord:
+        row = self._conn.execute(
+            "SELECT * FROM imported_files WHERE id = ?",
+            (import_id,),
+        ).fetchone()
+        if row is None:
+            raise KeyError(f"Imported file id not found: {import_id}")
+        return self._row_to_imported_record(row)
+
+    def list_imported(
+        self,
+        *,
+        media_type: Optional[str] = None,
+        query: str = "",
+        limit: int = 500,
+    ) -> list[ImportedFileRecord]:
+        clauses: list[str] = []
+        params: list[object] = []
+        if media_type in ("image", "video"):
+            clauses.append("media_type = ?")
+            params.append(media_type)
+        q = (query or "").strip().lower()
+        if q:
+            pat = f"%{_escape_like(q)}%"
+            clauses.append("(title_folded LIKE ? ESCAPE '\\' OR lower(source_path) LIKE ? ESCAPE '\\')")
+            params.extend([pat, pat])
+        where_sql = f"WHERE {' AND '.join(clauses)}" if clauses else ""
+        params.append(int(limit))
+        rows = self._conn.execute(
+            f"SELECT * FROM imported_files {where_sql} ORDER BY imported_unix DESC, id DESC LIMIT ?",
+            tuple(params),
+        ).fetchall()
+        return [self._row_to_imported_record(r) for r in rows]
+
+    def remove_imported(self, import_id: int) -> None:
+        """Remove an entry from imported_files and delete its thumbnail; never touches source_path."""
+        self.get_imported(import_id)
+        self._conn.execute("DELETE FROM imported_files WHERE id = ?", (import_id,))
+        self._conn.commit()
+        try:
+            self.imported_preview_path(import_id).unlink(missing_ok=True)
+        except OSError:
+            pass
 
     def rename(self, capture_id: int, new_title: str) -> CaptureRecord:
         clean = new_title.strip()

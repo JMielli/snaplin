@@ -93,6 +93,14 @@ class TestScrollingAndVideo(unittest.TestCase):
         self.assertIn("startx=10 starty=20 endx=649 endy=499", x11_desc)
         self.assertIn("mp4mux name=mux !", x11_desc)
         self.assertNotIn("faststart=true", x11_desc)
+        self.assertIn("volume name=micvol mute=false", x11_desc)
+
+        x11_muted = build_gst_pipeline_description(
+            RecordingSpec(output_path=Path("/tmp/test_muted.mp4"), backend="x11", record_mic=True),
+            include_audio=True,
+            mic_muted=True,
+        )
+        self.assertIn("volume name=micvol mute=true", x11_muted)
 
         wl_desc = build_gst_pipeline_description(
             RecordingSpec(

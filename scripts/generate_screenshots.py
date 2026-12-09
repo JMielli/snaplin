@@ -25,6 +25,18 @@ from snaplin.branding import APP_ICON_SVG  # noqa: E402
 from snaplin.editor.renderer import render_scene_to_pil  # noqa: E402
 from snaplin.models.frame import CaptureFrame, Rect  # noqa: E402
 from snaplin.models.scene import Annotation, ImageEffects, Scene, Stroke  # noqa: E402
+from snaplin.ui.video_editor_widget import (  # noqa: E402
+    TimelineAnnotationSpan,
+    annotation_kind_color_rgba,
+    choose_ruler_step,
+    choose_ruler_sub_step,
+    compute_timeline_layout,
+    draw_annotation_kind_icon,
+    format_ruler_tick,
+    format_timecode,
+    pack_annotation_lanes,
+    time_to_pixel,
+)
 
 OUT_DIR = ROOT / "docs" / "screenshots"
 
@@ -490,10 +502,22 @@ def render_editor_window(path: Path) -> None:
 
     draw_button(cr, wx + 14, wy + 11, 112, 32, "● Capturar", bg=(0.82, 0.16, 0.16, 1.0), border=None, font_size=12.0)
 
-    # StackSwitcher (Editor | Biblioteca)
-    sw_x = wx + ww / 2 - 110
-    draw_button(cr, sw_x, wy + 11, 108, 32, "Editor", bg=(0.27, 0.29, 0.34, 1.0), font_size=12.0)
-    draw_button(cr, sw_x + 112, wy + 11, 108, 32, "Biblioteca", bg=(0.18, 0.19, 0.22, 1.0), font_size=12.0)
+    # StackSwitcher (Editor | Biblioteca | Arquivos Importados | Exportações)
+    sw_x = wx + 188
+    tabs = [
+        ("Editor", 76, True),
+        ("Biblioteca", 98, False),
+        ("Arquivos Importados", 164, False),
+        ("Exportações", 108, False),
+    ]
+    cur_sw = sw_x
+    for t_lbl, t_w, t_act in tabs:
+        draw_button(
+            cr, cur_sw, wy + 11, t_w, 32, t_lbl,
+            bg=(0.27, 0.29, 0.34, 1.0) if t_act else (0.18, 0.19, 0.22, 1.0),
+            font_size=10.0,
+        )
+        cur_sw += t_w + 2
 
     # Header right controls
     draw_button(cr, wx + ww - 472, wy + 11, 34, 32, "↶", font_size=13.0)
@@ -765,8 +789,8 @@ def render_settings_window(path: Path) -> None:
     ])
     draw_group("Atalhos de Captura", [
         ("All-in-One (Captura Inteligente)", "Seleciona região ou janela e escolhe Imagem, Vídeo ou Página Longa", "key:Ctrl+Shift+S"),
-        ("Imagem — Região", "Captura uma área livre com mira e lupa de precisão", "key:Ctrl+Shift+1"),
         ("Vídeo MP4 — Região", "Grava um vídeo MP4 de uma área selecionada", "key:Ctrl+Shift+5"),
+        ("Gravação — Pausar / Retomar  •  Encerrar", "Controla gravação ativa sem sair da janela (Encerrar: Ctrl+Shift+E)", "key:Ctrl+Shift+P"),
     ], extra_header="Restaurar atalhos padrão")
 
     surf.write_to_png(str(path))
@@ -891,13 +915,567 @@ def render_tray_and_splash(path: Path) -> None:
     surf.write_to_png(str(path))
 
 
+# ---------------------------------------------------------------------------
+# 5. Video Editor & Interactive Timeline Screenshot (uses REAL timeline math + vector icons!)
+# ---------------------------------------------------------------------------
+def render_video_editor_window(path: Path) -> None:
+    W, H = 1360, 880
+    surf = cairo.ImageSurface(cairo.FORMAT_ARGB32, W, H)
+    cr = cairo.Context(surf)
+    draw_backdrop(cr, W, H)
+
+    wx, wy, ww, wh = 36, 26, W - 72, H - 52
+    draw_window_shell(cr, wx, wy, ww, wh, 14)
+
+    # HeaderBar
+    rounded_rect(cr, wx, wy, ww, 54, 14)
+    cr.set_source_rgba(0.18, 0.19, 0.22, 1.0)
+    cr.fill()
+    cr.rectangle(wx, wy + 38, ww, 16)
+    cr.fill()
+    cr.set_source_rgba(0.27, 0.29, 0.34, 0.9)
+    cr.move_to(wx, wy + 54)
+    cr.line_to(wx + ww, wy + 54)
+    cr.stroke()
+
+    draw_button(cr, wx + 14, wy + 11, 112, 32, "● Capturar", bg=(0.82, 0.16, 0.16, 1.0), border=None, font_size=12.0)
+
+    sw_x = wx + 188
+    tabs = [
+        ("Editor", 76, True),
+        ("Biblioteca", 98, False),
+        ("Arquivos Importados", 164, False),
+        ("Exportações", 108, False),
+    ]
+    cur_sw = sw_x
+    for t_lbl, t_w, t_act in tabs:
+        draw_button(
+            cr, cur_sw, wy + 11, t_w, 32, t_lbl,
+            bg=(0.27, 0.29, 0.34, 1.0) if t_act else (0.18, 0.19, 0.22, 1.0),
+            font_size=10.0,
+        )
+        cur_sw += t_w + 2
+
+    draw_button(cr, wx + ww - 472, wy + 11, 34, 32, "↶", font_size=13.0)
+    draw_button(cr, wx + ww - 432, wy + 11, 34, 32, "↷", font_size=13.0)
+    draw_button(cr, wx + ww - 392, wy + 11, 90, 32, "🗑 Excluir", bg=(0.45, 0.16, 0.18, 1.0), font_size=11.5)
+    draw_button(cr, wx + ww - 296, wy + 11, 78, 32, "Copiar", bg=(0.21, 0.52, 0.89, 1.0), border=None, font_size=11.5)
+    draw_button(cr, wx + ww - 212, wy + 11, 94, 32, "◧ Painel", bg=(0.27, 0.29, 0.34, 1.0), font_size=11.5)
+    draw_button(cr, wx + ww - 112, wy + 11, 34, 32, "", font_size=11.5)
+    draw_gear_icon(cr, wx + ww - 95, wy + 27, 6.5)
+    draw_window_controls(cr, wx + ww - 22, wy + 27)
+
+    # Tool Ribbon (active because Anotar Vídeo is enabled)
+    ry = wy + 62
+    tools = [
+        ("↖ Mover", False), ("↗ Seta", False), ("💬 Balão", False), ("T Texto", False),
+        ("▢ Forma", False), ("╱ Linha", False), ("🖍 Destaque", False), ("▒ Desfoque", True),
+        ("✎ Caneta", False), ("① Passo", False), ("★ Carimbo", False), ("🔍 Lupa", False),
+    ]
+    tx = wx + 12
+    for tlbl, active in tools:
+        pw, _ = draw_text(cr, tlbl, tx, ry, size=10.5, color=(0, 0, 0, 0))
+        tw = pw + 18
+        if tx + tw > wx + ww - 12:
+            break
+        draw_button(
+            cr, tx, ry, tw, 32, tlbl,
+            bg=(0.21, 0.52, 0.89, 0.28) if active else (0.19, 0.20, 0.23, 1.0),
+            border=(0.13, 0.83, 0.93, 0.90) if active else (0.28, 0.30, 0.35, 0.5),
+            font_size=10.5,
+            radius=6.0,
+        )
+        tx += tw + 5
+
+    cr.set_source_rgba(0.26, 0.28, 0.33, 0.8)
+    cr.move_to(wx, ry + 40)
+    cr.line_to(wx + ww, ry + 40)
+    cr.stroke()
+
+    # Main layout: Left Video + Timeline, Right Sidebar (with Annotation Timing controls)
+    sidebar_w = 276
+    body_y = ry + 46
+    body_h = wh - (body_y - wy) - 28
+    left_x = wx + 12
+    left_w = ww - sidebar_w - 30
+
+    # Video Stage (top of Gtk.Paned)
+    stage_h = 374
+    rounded_rect(cr, left_x, body_y, left_w, stage_h, 8)
+    cr.set_source_rgba(0.05, 0.06, 0.07, 1.0)
+    cr.fill()
+
+    frame = _make_sample_capture_frame()
+    scene = Scene()
+    scene.annotations.extend([
+        Annotation(id=1, kind="blur", x=516, y=114, x2=706, y2=145, variant="pixelate", block_px=9, start_sec=2.5, end_sec=8.0),
+        Annotation(id=2, kind="arrow", x=470, y=56, x2=395, y2=114, stroke=Stroke("#E01B24FF", 5.0), start_sec=4.0, end_sec=9.5),
+        Annotation(
+            id=3, kind="callout",
+            x=445, y=195, x2=715, y2=265, tail_x=415, tail_y=282,
+            text="Dado sensível ocultado!", fill="#1C71D8FF", text_color="#FFFFFFFF", font_size=16.0,
+            start_sec=5.0, end_sec=11.0,
+        ),
+    ])
+    rendered_pil = render_scene_to_pil(frame, scene)
+    rendered_surf = pil_to_cairo_surface(rendered_pil)
+    scale = min((left_w - 32) / rendered_pil.width, (stage_h - 18) / rendered_pil.height)
+    dw, dh = rendered_pil.width * scale, rendered_pil.height * scale
+    dx = left_x + (left_w - dw) / 2
+    dy = body_y + (stage_h - dh) / 2
+    cr.save()
+    cr.translate(dx, dy)
+    cr.scale(scale, scale)
+    cr.set_source_surface(rendered_surf, 0, 0)
+    cr.paint()
+    cr.restore()
+
+    # Resizable Gtk.Paned horizontal splitter handle
+    paned_y = body_y + stage_h + 6
+    rounded_rect(cr, left_x, paned_y, left_w, 6, 3)
+    cr.set_source_rgba(0.13, 0.83, 0.93, 0.50)
+    cr.fill()
+    rounded_rect(cr, left_x + left_w / 2 - 24, paned_y + 1.5, 48, 3, 1.5)
+    cr.set_source_rgba(0.85, 0.94, 0.98, 0.85)
+    cr.fill()
+
+    # Interactive Timeline rendered with REAL layout, lane packing, ruler math & Cairo vector icons
+    tl_x = left_x
+    tl_y = paned_y + 12
+    tl_w = left_w
+    tl_h = 192
+    duration = 19.4
+    in_sec = 1.5
+    out_sec = 16.0
+    pos_sec = 6.2
+    pad_x = 28.0
+    track_w = tl_w - pad_x * 2.0
+
+    spans = [
+        TimelineAnnotationSpan(1, "blur", 2.5, 8.0, "#8B5CF6FF", "Desfoque"),
+        TimelineAnnotationSpan(2, "arrow", 4.0, 9.5, "#E01B24FF", "Seta"),
+        TimelineAnnotationSpan(3, "callout", 5.0, 11.0, "#1C71D8FF", "Dado sensível ocultado!"),
+        TimelineAnnotationSpan(4, "highlight", 10.2, 14.5, "#F5C211FF", "Destaque"),
+        TimelineAnnotationSpan(5, "text", 12.0, 16.5, "#2EC27EFF", "Conclusão"),
+    ]
+    assignments, lane_count = pack_annotation_lanes(spans)
+    layout = compute_timeline_layout(float(tl_h), lane_count)
+
+    cr.save()
+    cr.translate(tl_x, tl_y)
+    rounded_rect(cr, 0, 0, tl_w, tl_h, 6)
+    cr.clip()
+
+    # Background + trim lane
+    cr.set_source_rgba(0.11, 0.12, 0.14, 1.0)
+    cr.rectangle(0, 0, tl_w, tl_h)
+    cr.fill()
+    cr.set_source_rgba(0.15, 0.16, 0.19, 1.0)
+    cr.rectangle(0, 0, tl_w, layout.trim_lane_bottom)
+    cr.fill()
+    cr.set_source_rgba(0.24, 0.26, 0.30, 0.65)
+    cr.set_line_width(1.0)
+    cr.move_to(0, layout.trim_lane_bottom)
+    cr.line_to(tl_w, layout.trim_lane_bottom)
+    cr.stroke()
+
+    # Upper video track groove + lower annotation band groove
+    cr.set_source_rgba(0.24, 0.26, 0.30, 1.0)
+    cr.rectangle(pad_x, layout.track_bar_y, track_w, layout.track_bar_h)
+    cr.fill()
+    cr.set_source_rgba(0.14, 0.16, 0.20, 1.0)
+    cr.rectangle(pad_x, layout.ann_band_y, track_w, layout.ann_band_h)
+    cr.fill()
+    cr.set_source_rgba(0.26, 0.29, 0.35, 0.55)
+    cr.move_to(pad_x, layout.ann_band_y)
+    cr.line_to(pad_x + track_w, layout.ann_band_y)
+    cr.stroke()
+
+    # Adaptive ruler & vertical guide lines
+    step = choose_ruler_step(duration, track_w)
+    sub_step = choose_ruler_sub_step(step)
+    cr.select_font_face("Monospace", cairo.FONT_SLANT_NORMAL, cairo.FONT_WEIGHT_NORMAL)
+    cr.set_font_size(10.5)
+    t_cur = 0.0
+    last_r = -100.0
+    while t_cur <= duration + 1e-6:
+        gx = time_to_pixel(t_cur, duration, pad_x, track_w)
+        cr.set_source_rgba(0.32, 0.35, 0.42, 0.25)
+        cr.set_line_width(1.0)
+        cr.move_to(gx, layout.track_bar_y)
+        cr.line_to(gx, layout.ruler_y - 2.0)
+        cr.stroke()
+
+        cr.set_source_rgba(0.62, 0.66, 0.72, 0.92)
+        cr.set_line_width(1.2)
+        cr.move_to(gx, layout.ruler_y)
+        cr.line_to(gx, layout.ruler_y + 9.0)
+        cr.stroke()
+
+        lbl = format_ruler_tick(t_cur) if step >= 1.0 else format_timecode(t_cur)
+        ext = cr.text_extents(lbl)
+        lx = max(4.0, min(tl_w - ext.width - 4.0, gx - ext.width / 2.0))
+        if lx >= last_r + 10.0:
+            cr.set_source_rgba(0.84, 0.87, 0.92, 0.96)
+            cr.move_to(lx, layout.ruler_y + 21.0)
+            cr.show_text(lbl)
+            last_r = lx + ext.width
+
+        sub_t = t_cur + sub_step
+        while sub_t < min(duration, t_cur + step) - 1e-4:
+            hx = time_to_pixel(sub_t, duration, pad_x, track_w)
+            cr.set_source_rgba(0.44, 0.48, 0.54, 0.72)
+            cr.set_line_width(1.0)
+            cr.move_to(hx, layout.ruler_y)
+            cr.line_to(hx, layout.ruler_y + 4.5)
+            cr.stroke()
+            sub_t += sub_step
+        t_cur += step
+
+    in_x = time_to_pixel(in_sec, duration, pad_x, track_w)
+    out_x = time_to_pixel(out_sec, duration, pad_x, track_w)
+    pos_x = time_to_pixel(pos_sec, duration, pad_x, track_w)
+
+    # IN -> OUT highlight & played progress
+    cr.set_source_rgba(0.20, 0.52, 0.89, 0.58)
+    cr.rectangle(in_x, layout.track_bar_y - 1.5, out_x - in_x, layout.track_bar_h + 3.0)
+    cr.fill()
+    cr.set_source_rgba(1.0, 0.65, 0.0, 0.90)
+    cr.rectangle(pad_x, layout.track_bar_y + 4.0, pos_x - pad_x, layout.track_bar_h - 8.0)
+    cr.fill()
+
+    # Annotation/effect pills + vector icons in bottom band
+    for sp in spans:
+        lane = assignments[sp.ann_id]
+        row_y = layout.ann_band_y + 3.0 + lane * (layout.row_h + layout.row_gap)
+        rx = time_to_pixel(sp.start_sec, duration, pad_x, track_w)
+        rw = max(16.0, time_to_pixel(sp.end_sec, duration, pad_x, track_w) - rx)
+        is_sel = sp.ann_id == 1
+        rc, gc, bc = annotation_kind_color_rgba(sp.kind, sp.color_hex)
+        rounded_rect(cr, rx, row_y, rw, layout.row_h, 4.0)
+        cr.set_source_rgba(rc, gc, bc, 0.42 if is_sel else 0.26)
+        cr.fill_preserve()
+        cr.set_source_rgba(1.0, 1.0, 1.0, 0.95) if is_sel else cr.set_source_rgba(rc, gc, bc, 0.78)
+        cr.set_line_width(1.6 if is_sel else 1.1)
+        cr.stroke()
+        if is_sel:
+            cr.set_source_rgba(1.0, 1.0, 1.0, 0.82)
+            cr.set_line_width(1.6)
+            cr.move_to(rx + 3.5, row_y + 4.0)
+            cr.line_to(rx + 3.5, row_y + layout.row_h - 4.0)
+            cr.move_to(rx + rw - 3.5, row_y + 4.0)
+            cr.line_to(rx + rw - 3.5, row_y + layout.row_h - 4.0)
+            cr.stroke()
+        icon_sz = max(10.0, min(14.0, layout.row_h - 6.0))
+        icon_cx = rx + 9.0 + icon_sz * 0.5
+        icon_cy = row_y + layout.row_h * 0.5
+        cr.set_source_rgba(0.97, 0.98, 1.0, 0.98)
+        draw_annotation_kind_icon(cr, sp.kind, icon_cx, icon_cy, icon_sz)
+        cr.select_font_face("Sans", cairo.FONT_SLANT_NORMAL, cairo.FONT_WEIGHT_BOLD)
+        cr.set_font_size(10.0)
+        cr.set_source_rgba(0.95, 0.97, 1.0, 0.94)
+        ext_l = cr.text_extents(sp.label)
+        cr.move_to(icon_cx + icon_sz * 0.5 + 6.0, row_y + layout.row_h * 0.5 + ext_l.height * 0.36)
+        cr.show_text(sp.label)
+
+    # IN / OUT / Playhead needles & pills
+    def draw_tl_pill(cx: float, y_top: float, txt: str, bg, fg):
+        cr.select_font_face("Monospace", cairo.FONT_SLANT_NORMAL, cairo.FONT_WEIGHT_BOLD)
+        cr.set_font_size(10.5)
+        ex = cr.text_extents(txt)
+        pw = ex.width + 10.0
+        px = max(4.0, min(tl_w - pw - 4.0, cx - pw / 2.0))
+        cr.set_source_rgba(*bg)
+        cr.rectangle(px, y_top, pw, 16.0)
+        cr.fill()
+        cr.set_source_rgba(*fg)
+        cr.move_to(px + 5.0, y_top + 12.0)
+        cr.show_text(txt)
+
+    for hx, col, pill_bg, label in (
+        (in_x, (0.18, 0.76, 0.49), (0.12, 0.50, 0.31, 0.96), f"IN {format_timecode(in_sec)}"),
+        (out_x, (0.92, 0.22, 0.22), (0.68, 0.14, 0.14, 0.96), f"OUT {format_timecode(out_sec)}"),
+    ):
+        cr.set_source_rgba(*col, 0.72)
+        cr.set_line_width(1.8)
+        cr.move_to(hx, 27.0)
+        cr.line_to(hx, layout.ann_band_y + layout.ann_band_h)
+        cr.stroke()
+        cr.set_source_rgba(*col, 1.0)
+        cr.move_to(hx - 6.0, 20.0)
+        cr.line_to(hx + 6.0, 20.0)
+        cr.line_to(hx, 28.0)
+        cr.close_path()
+        cr.fill()
+        draw_tl_pill(hx, 4.0, label, pill_bg, (1, 1, 1, 1))
+
+    cr.set_source_rgba(1.0, 1.0, 1.0, 0.98)
+    cr.set_line_width(2.4)
+    cr.move_to(pos_x, layout.track_bar_y - 6.0)
+    cr.line_to(pos_x, layout.ann_band_y + layout.ann_band_h + 2.0)
+    cr.stroke()
+    cr.set_source_rgba(1.0, 0.82, 0.0, 1.0)
+    cr.arc(pos_x, layout.track_bar_y + layout.track_bar_h / 2.0, 7.0, 0, math.tau)
+    cr.fill_preserve()
+    cr.set_source_rgba(0.08, 0.08, 0.1, 1.0)
+    cr.set_line_width(1.6)
+    cr.stroke()
+    draw_tl_pill(pos_x, layout.playhead_pill_y, format_timecode(pos_sec), (0.96, 0.72, 0.04, 0.96), (0.08, 0.08, 0.10, 1.0))
+    cr.restore()
+
+    # Transport & Zoom row
+    tr_y = tl_y + tl_h + 10
+    draw_button(cr, left_x, tr_y, 114, 30, "▶ Reproduzir", bg=(0.21, 0.52, 0.89, 1.0), border=None, font_size=10.0)
+    draw_button(cr, left_x + 120, tr_y, 30, 30, "◀", font_size=10.5)
+    draw_button(cr, left_x + 154, tr_y, 30, 30, "▶", font_size=10.5)
+    draw_button(cr, left_x + 190, tr_y, 34, 30, "🔊", font_size=10.5)
+    draw_button(cr, left_x + 230, tr_y, 118, 30, "[ Marcar Início", font_size=9.5)
+    draw_button(cr, left_x + 354, tr_y, 102, 30, "Marcar Fim ]", font_size=9.5)
+    draw_text(cr, "00:06.2 / 00:19.4  •  Trecho: 00:01.5 → 00:16.0", left_x + 472, tr_y + 7, size=10.0, color=(0.76, 0.80, 0.86, 1.0))
+    draw_button(cr, left_x + left_w - 104, tr_y, 28, 30, "−", bg=(0.17, 0.18, 0.21, 1.0), font_size=12.0)
+    draw_button(cr, left_x + left_w - 72, tr_y, 40, 30, "1.0×", bg=(0.17, 0.18, 0.21, 1.0), font_size=10.0)
+    draw_button(cr, left_x + left_w - 28, tr_y, 28, 30, "+", bg=(0.17, 0.18, 0.21, 1.0), font_size=12.0)
+
+    # Action bar
+    ac_y = tr_y + 38
+    action_items = [
+        ("✏️ Anotar Vídeo", 128, (0.02, 0.56, 0.72, 0.38), (0.13, 0.83, 0.93, 0.85)),
+        ("✓ Aplicar Anotações", 150, (0.21, 0.52, 0.89, 1.0), None),
+        ("✂ Remover Trecho", 140, (0.22, 0.23, 0.27, 1.0), (0.32, 0.34, 0.39, 0.9)),
+        ("✂ Manter Trecho", 130, (0.22, 0.23, 0.27, 1.0), (0.32, 0.34, 0.39, 0.9)),
+        ("📷 Frame", 84, (0.22, 0.23, 0.27, 1.0), (0.32, 0.34, 0.39, 0.9)),
+        ("🎞 GIF", 70, (0.22, 0.23, 0.27, 1.0), (0.32, 0.34, 0.39, 0.9)),
+        ("💾 Salvar / Comprimir MP4…", 202, (0.21, 0.52, 0.89, 1.0), None),
+    ]
+    total_aw = sum(w for _, w, _, _ in action_items) + (len(action_items) - 1) * 6
+    ax = left_x + (left_w - total_aw) / 2
+    for albl, aw, abg, abrd in action_items:
+        draw_button(cr, ax, ac_y, aw, 30, albl, bg=abg, border=abrd, font_size=9.5)
+        ax += aw + 6
+
+    # Right Sidebar with Annotation Timing section
+    sbx = wx + ww - sidebar_w - 6
+    sby = body_y
+    cr.set_source_rgba(0.16, 0.17, 0.19, 1.0)
+    cr.rectangle(sbx, sby, sidebar_w, body_h)
+    cr.fill()
+    cr.set_source_rgba(0.26, 0.28, 0.33, 0.9)
+    cr.rectangle(sbx - 5, sby, 5, body_h)
+    cr.fill()
+
+    draw_text(cr, "Estilos Rápidos (Cor)", sbx + 14, sby + 12, size=12.5, weight="Bold")
+    swatches = [
+        (0.88, 0.11, 0.14), (0.11, 0.44, 0.85), (0.18, 0.76, 0.49), (0.96, 0.76, 0.07),
+        (1.0, 0.47, 0.0), (0.57, 0.25, 0.67), (1.0, 1.0, 1.0), (0.10, 0.10, 0.10),
+    ]
+    for i, (r, g, b) in enumerate(swatches):
+        cx = sbx + 30 + (i % 4) * 58
+        cy = sby + 58 + (i // 4) * 42
+        cr.set_source_rgba(r, g, b, 1.0)
+        cr.arc(cx, cy, 14, 0, math.tau)
+        cr.fill_preserve()
+        cr.set_source_rgba(0.45, 0.48, 0.55, 0.9)
+        cr.set_line_width(1.6)
+        cr.stroke()
+
+    props = [("Espessura:", "4"), ("Fonte (px):", "18"), ("Estilo:", "pixelate ▾")]
+    for i, (pl, pv) in enumerate(props):
+        py = sby + 140 + i * 38
+        draw_text(cr, pl, sbx + 14, py + 6, size=11.5)
+        draw_button(cr, sbx + 128, py, 132, 28, pv, font_size=11.0, radius=6.0)
+
+    draw_button(cr, sbx + 14, sby + 262, 246, 30, "Excluir objeto (Del)", bg=(0.68, 0.18, 0.20, 1.0), border=None, font_size=11.0)
+
+    # Video Annotation Timing controls
+    cr.set_source_rgba(0.28, 0.30, 0.36, 0.85)
+    cr.move_to(sbx + 14, sby + 308)
+    cr.line_to(sbx + sidebar_w - 14, sby + 308)
+    cr.stroke()
+    draw_text(cr, "Tempo da Anotação (s)", sbx + 14, sby + 320, size=12.5, weight="Bold", color=(0.13, 0.83, 0.93, 1.0))
+    draw_text(cr, "Início (s):", sbx + 14, sby + 356, size=11.5)
+    draw_button(cr, sbx + 132, sby + 350, 128, 28, "−   2.5   +", font_size=11.0, radius=6.0)
+    draw_text(cr, "Fim (s):", sbx + 14, sby + 394, size=11.5)
+    draw_button(cr, sbx + 132, sby + 388, 128, 28, "−   8.0   +", font_size=11.0, radius=6.0)
+    draw_button(cr, sbx + 14, sby + 430, 246, 32, "Usar intervalo IN → OUT", font_size=11.0, radius=7.0)
+
+    # Hint card in sidebar
+    rounded_rect(cr, sbx + 14, sby + 480, 246, 96, 8)
+    cr.set_source_rgba(0.13, 0.83, 0.93, 0.10)
+    cr.fill_preserve()
+    cr.set_source_rgba(0.13, 0.83, 0.93, 0.35)
+    cr.set_line_width(1.0)
+    cr.stroke()
+    draw_text(
+        cr,
+        "Dica: arraste as bordas das barras com ícone na parte inferior da timeline para ajustar o tempo mesmo fora do modo Anotar.",
+        sbx + 24, sby + 490, size=10.0, color=(0.78, 0.88, 0.94, 1.0), max_width=226,
+    )
+
+    # Bottom status bar
+    draw_text(cr, "🎥 Video_2026-12-09_16-41-04.mp4  •  1280 × 720  •  5 anotações temporais", wx + 16, wy + wh - 24, size=10.5, color=(0.74, 0.78, 0.84, 1.0))
+
+    surf.write_to_png(str(path))
+
+
+# ---------------------------------------------------------------------------
+# 6. Imported Files, Exports Queue & Recording HUD Showcase Screenshot
+# ---------------------------------------------------------------------------
+def render_imported_exports_hud(path: Path) -> None:
+    W, H = 1360, 740
+    surf = cairo.ImageSurface(cairo.FORMAT_ARGB32, W, H)
+    cr = cairo.Context(surf)
+    draw_backdrop(cr, W, H)
+
+    # Left Card: Imported Files View (Copy-on-Edit + Zoom + Grid/List)
+    lx, ly, lw, lh = 34, 34, 760, 560
+    draw_window_shell(cr, lx, ly, lw, lh, 14)
+    rounded_rect(cr, lx, ly, lw, 48, 14)
+    cr.set_source_rgba(0.18, 0.19, 0.22, 1.0)
+    cr.fill()
+    cr.rectangle(lx, ly + 34, lw, 14)
+    cr.fill()
+    draw_text(cr, "Arquivos Importados — Edição Não-Destrutiva", lx + 18, ly + 13, size=13.0, weight="Bold")
+    draw_window_controls(cr, lx + lw - 20, ly + 24)
+
+    # Toolbar inside Imported Files
+    tby = ly + 60
+    draw_button(cr, lx + 16, tby, 152, 30, "🔍 Buscar…", bg=(0.12, 0.13, 0.16, 1.0), fg=(0.58, 0.62, 0.68, 1.0), font_size=9.5)
+    draw_button(cr, lx + 174, tby, 54, 30, "Todos", bg=(0.27, 0.29, 0.34, 1.0), font_size=9.5)
+    draw_button(cr, lx + 230, tby, 68, 30, "Imagens", bg=(0.19, 0.20, 0.23, 1.0), font_size=9.5)
+    draw_button(cr, lx + 300, tby, 58, 30, "Vídeos", bg=(0.19, 0.20, 0.23, 1.0), font_size=9.5)
+    draw_button(cr, lx + 366, tby, 94, 30, "−  100%  +", bg=(0.19, 0.20, 0.23, 1.0), font_size=9.5)
+    draw_button(cr, lx + 468, tby, 138, 30, "Importar arquivos…", bg=(0.21, 0.52, 0.89, 1.0), border=None, font_size=9.5)
+    draw_button(cr, lx + 612, tby, 132, 30, "Importar pasta…", font_size=9.5)
+
+    draw_text(
+        cr,
+        "Os arquivos originais nunca são alterados — ao editar, uma cópia é salva em ~/Pictures/snapLin e na Biblioteca.",
+        lx + 18, tby + 40, size=10.0, color=(0.64, 0.69, 0.76, 1.0),
+    )
+
+    cards = [
+        ("sprint_demo_review.mp4", "🎥 Vídeo • 1920×1080", (0.14, 0.30, 0.52)),
+        ("arquitetura_api_v2.png", "📷 Imagem • 1440×900", (0.15, 0.44, 0.38)),
+        ("fluxo_checkout_bug.mp4", "🎥 Vídeo • 1280×720", (0.42, 0.20, 0.50)),
+        ("dashboard_metricas.png", "📷 Imagem • 1600×920", (0.52, 0.30, 0.14)),
+        ("tutorial_onboarding.mp4", "🎥 Vídeo • 1920×1080", (0.16, 0.38, 0.48)),
+        ("layout_dark_mode.png", "📷 Imagem • 1280×800", (0.26, 0.28, 0.42)),
+    ]
+    for idx, (fname, meta, tint) in enumerate(cards):
+        col = idx % 3
+        row = idx // 3
+        cx = lx + 18 + col * 244
+        cy = tby + 68 + row * 184
+        rounded_rect(cr, cx, cy, 228, 170, 10)
+        cr.set_source_rgba(0.18, 0.19, 0.23, 1.0)
+        cr.fill_preserve()
+        cr.set_source_rgba(0.28, 0.31, 0.37, 0.85)
+        cr.set_line_width(1.0)
+        cr.stroke()
+        rounded_rect(cr, cx + 10, cy + 10, 208, 94, 7)
+        cr.set_source_rgba(*tint, 0.75)
+        cr.fill()
+        draw_text(cr, "▶ MP4" if "Vídeo" in meta else "🖼 PNG", cx + 82, cy + 48, size=12.5, weight="Bold", color=(1, 1, 1, 0.92))
+        draw_text(cr, fname, cx + 12, cy + 112, size=10.5, weight="Bold")
+        draw_text(cr, meta, cx + 12, cy + 130, size=9.5, color=(0.66, 0.70, 0.76, 1.0))
+        draw_button(cr, cx + 12, cy + 146, 68, 20, "Abrir", bg=(0.21, 0.52, 0.89, 1.0), border=None, font_size=9.5, radius=5.0)
+        draw_button(cr, cx + 86, cy + 146, 74, 20, "Remover", font_size=9.5, radius=5.0)
+
+    # Right Card: Exports & Compression Queue
+    rx, ry, rw, rh = 816, 34, 510, 560
+    draw_window_shell(cr, rx, ry, rw, rh, 14)
+    rounded_rect(cr, rx, ry, rw, 48, 14)
+    cr.set_source_rgba(0.18, 0.19, 0.22, 1.0)
+    cr.fill()
+    cr.rectangle(rx, ry + 34, rw, 14)
+    cr.fill()
+    draw_text(cr, "Exportações e Compressões", rx + 18, ry + 13, size=13.0, weight="Bold")
+    draw_button(cr, rx + rw - 216, ry + 10, 134, 28, "Limpar concluídos", font_size=9.5)
+    draw_window_controls(cr, rx + rw - 20, ry + 24)
+
+    jobs = [
+        ("Video_sprint_review_medium.mp4", "Equilibrado / Web (1080p)", "Processando…", "running", "18,4 MB → ~6,2 MB"),
+        ("demo_onboarding_compact.mp4", "Compacto / WhatsApp (720p)", "✓ Concluído  •  24,8 MB → 4,6 MB (-81%)", "done", ""),
+        ("fluxo_checkout_anotado.gif", "GIF Animado (12 fps)", "✓ Concluído  •  1,92 MB", "done", ""),
+    ]
+    jy = ry + 68
+    for title, preset, status, st_kind, est in jobs:
+        jh = 128 if st_kind == "done" else 112
+        rounded_rect(cr, rx + 18, jy, rw - 36, jh, 12)
+        cr.set_source_rgba(0.18, 0.20, 0.24, 1.0)
+        cr.fill_preserve()
+        if st_kind == "running":
+            cr.set_source_rgba(0.02, 0.71, 0.83, 0.70)
+            cr.set_line_width(1.5)
+        else:
+            cr.set_source_rgba(0.28, 0.30, 0.36, 0.8)
+            cr.set_line_width(1.0)
+        cr.stroke()
+
+        if st_kind == "running":
+            # SnapLin gradient spinner arc
+            scx, scy = rx + 40, jy + 32
+            cr.set_line_width(3.0)
+            cr.set_source_rgba(0.58, 0.64, 0.72, 0.25)
+            cr.arc(scx, scy, 10, 0, math.tau)
+            cr.stroke()
+            cr.set_source_rgba(0.13, 0.83, 0.93, 1.0)
+            cr.arc(scx, scy, 10, -math.pi / 2, math.pi * 0.8)
+            cr.stroke()
+            tx0 = rx + 62
+        else:
+            tx0 = rx + 32
+        draw_text(cr, title, tx0, jy + 16, size=12.0, weight="Bold")
+        draw_text(cr, preset, tx0, jy + 38, size=10.5, color=(0.66, 0.70, 0.76, 1.0))
+        st_col = (0.13, 0.83, 0.93, 1.0) if st_kind == "running" else (0.18, 0.82, 0.54, 1.0)
+        draw_text(cr, status + (f"  ({est})" if est else ""), tx0, jy + 62, size=10.5, weight="SemiBold", color=st_col)
+        if st_kind == "done":
+            draw_button(cr, rx + 32, jy + 88, 138, 26, "📋 Copiar arquivo", bg=(0.21, 0.52, 0.89, 1.0), border=None, font_size=9.5, radius=6.0)
+            draw_button(cr, rx + 178, jy + 88, 116, 26, "📂 Abrir pasta", font_size=9.5, radius=6.0)
+        jy += jh + 14
+
+    # Bottom Showcase Strip: Floating Recording HUD (edge-docked + live mic mute + shortcuts)
+    hy = 618
+    rounded_rect(cr, 34, hy, W - 68, 92, 14)
+    cr.set_source_rgba(0.06, 0.09, 0.16, 0.95)
+    cr.fill_preserve()
+    cr.set_source_rgba(0.02, 0.71, 0.83, 0.65)
+    cr.set_line_width(1.6)
+    cr.stroke()
+
+    draw_text(cr, "HUD Flutuante de Gravação (acoplamento automático horizontal/vertical + mute ao vivo)", 56, hy + 14, size=11.5, weight="Bold", color=(0.68, 0.86, 0.95, 1.0))
+    # Simulated HUD pill
+    hx, hy2 = 56, hy + 42
+    rounded_rect(cr, hx, hy2, 562, 38, 10)
+    cr.set_source_rgba(0.11, 0.14, 0.22, 1.0)
+    cr.fill_preserve()
+    cr.set_source_rgba(0.02, 0.71, 0.83, 0.55)
+    cr.set_line_width(1.2)
+    cr.stroke()
+    draw_text(cr, "● REC  00:14", hx + 16, hy2 + 10, size=12.0, weight="Bold", color=(0.94, 0.27, 0.22, 1.0))
+    draw_button(cr, hx + 154, hy2 + 5, 104, 28, "❚❚ Pausar", font_size=10.0, radius=6.0)
+    draw_button(cr, hx + 266, hy2 + 5, 92, 28, "■ Parar", bg=(0.82, 0.16, 0.16, 1.0), border=None, font_size=10.0, radius=6.0)
+    draw_button(cr, hx + 366, hy2 + 5, 128, 28, "🎤 Mic Ativo", bg=(0.06, 0.72, 0.50, 0.25), border=(0.06, 0.72, 0.50, 0.75), font_size=10.0, radius=6.0)
+    draw_button(cr, hx + 502, hy2 + 5, 44, 28, "⇅", font_size=12.0, radius=6.0)
+
+    draw_text(cr, "Atalhos durante gravação:", 646, hy + 51, size=10.5, color=(0.76, 0.80, 0.88, 1.0))
+    draw_button(cr, 846, hy + 45, 124, 30, "Ctrl+Shift+P", bg=(0.14, 0.16, 0.21, 1.0), border=(0.38, 0.42, 0.50, 0.9), font_size=10.5, weight="Bold", radius=6.0)
+    draw_text(cr, "Pausar", 978, hy + 51, size=10.5, color=(0.78, 0.82, 0.88, 1.0))
+    draw_button(cr, 1042, hy + 45, 124, 30, "Ctrl+Shift+E", bg=(0.14, 0.16, 0.21, 1.0), border=(0.38, 0.42, 0.50, 0.9), font_size=10.5, weight="Bold", radius=6.0)
+    draw_text(cr, "Encerrar", 1174, hy + 51, size=10.5, color=(0.78, 0.82, 0.88, 1.0))
+
+    surf.write_to_png(str(path))
+
+
 def main() -> None:
     OUT_DIR.mkdir(parents=True, exist_ok=True)
     render_capture_window(OUT_DIR / "capture-window.png")
     render_editor_window(OUT_DIR / "editor-window.png")
+    render_video_editor_window(OUT_DIR / "video-editor-window.png")
+    render_imported_exports_hud(OUT_DIR / "imported-and-exports.png")
     render_settings_window(OUT_DIR / "settings-window.png")
     render_tray_and_splash(OUT_DIR / "tray-and-splash.png")
-    print(f"Generated 4 screenshots in {OUT_DIR}")
+    print(f"Generated 6 screenshots in {OUT_DIR}")
 
 
 if __name__ == "__main__":

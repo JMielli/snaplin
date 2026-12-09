@@ -88,15 +88,19 @@ class TestSnapLinFeatures(unittest.TestCase):
 
             p1 = save_image_to_captures_dir(created, "Captura Teste", b"\x89PNG\r\n\x1a\nfirst")
             p2 = save_image_to_captures_dir(created, "Captura Teste", b"\x89PNG\r\n\x1a\nsecond")
-            self.assertEqual(p1.name, "Captura Teste.png")
-            self.assertEqual(p2.name, "Captura Teste (2).png")
+            self.assertEqual(p1.name, "Captura_Teste.png")
+            self.assertEqual(p2.name, "Captura_Teste_copia1.png")
             self.assertEqual(p1.read_bytes(), b"\x89PNG\r\n\x1a\nfirst")
             self.assertEqual(p2.read_bytes(), b"\x89PNG\r\n\x1a\nsecond")
 
+            set_language("en_US")
+            p3 = save_image_to_captures_dir(created, "Captura Teste", b"\x89PNG\r\n\x1a\nthird")
+            self.assertEqual(p3.name, "Captura_Teste_copy1.png")
+
             src_vid = fake_home / "tmp.mp4"
             src_vid.write_bytes(b"ftypmp42")
-            vp = save_video_to_captures_dir(created, "Meu Video: 01", src_vid)
-            self.assertEqual(vp.name, "Meu Video- 01.mp4")
+            vp = save_video_to_captures_dir(created, "Meu Vídeo: 01", src_vid)
+            self.assertEqual(vp.name, "Meu_Video_01.mp4")
             self.assertEqual(vp.read_bytes(), b"ftypmp42")
 
     def test_autostart_desktop_toggle(self):
@@ -124,6 +128,7 @@ class TestSnapLinFeatures(unittest.TestCase):
                 language="en_US",
                 autostart=True,
                 captures_dir=str(Path(td) / "custom_snaps"),
+                video_timeline_height=224,
             )
             displaced = cfg.set_shortcut("image_region", "ctrl+alt+f9")
             self.assertIsNone(displaced)
@@ -141,6 +146,7 @@ class TestSnapLinFeatures(unittest.TestCase):
             self.assertEqual(loaded.theme, "light")
             self.assertEqual(loaded.language, "en_US")
             self.assertTrue(loaded.autostart)
+            self.assertEqual(loaded.video_timeline_height, 224)
             self.assertEqual(loaded.resolved_captures_dir(), Path(td) / "custom_snaps")
             self.assertEqual(set(loaded.shortcuts.keys()), set(CAPTURE_ACTION_IDS))
             self.assertEqual(loaded.shortcuts["all_in_one"], "Ctrl+Alt+F9")
@@ -148,6 +154,8 @@ class TestSnapLinFeatures(unittest.TestCase):
             loaded.reset_shortcuts()
             self.assertEqual(loaded.shortcuts, default_shortcuts())
             self.assertEqual(loaded.global_hotkey, default_shortcuts()["all_in_one"])
+            self.assertEqual(loaded.shortcuts["recording_pause"], "Ctrl+Shift+P")
+            self.assertEqual(loaded.shortcuts["recording_stop"], "Ctrl+Shift+E")
 
     def test_hotkey_normalization_and_parsing(self):
         self.assertEqual(normalize_hotkey("ctrl+shift+s"), "Ctrl+Shift+S")
@@ -268,6 +276,11 @@ class TestSnapLinFeatures(unittest.TestCase):
         css = css_path.read_text(encoding="utf-8")
         self.assertIn(".capture-editor-btn", css)
         self.assertIn(".capture-profile-btn-active", css)
+        self.assertIn(".recording-hud-vertical", css)
+        self.assertIn(".hud-mic-active", css)
+        self.assertIn(".hud-mic-muted", css)
+        self.assertIn(".video-annotate-active", css)
+        self.assertIn(".imported-path-missing", css)
 
 
 if __name__ == "__main__":

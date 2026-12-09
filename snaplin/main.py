@@ -71,6 +71,17 @@ _ACTION_SPECS: dict[str, tuple[CaptureMode, SelectionMode]] = {
 }
 
 
+def resolve_recording_shortcut_action(action_id: str, *, is_recording: bool) -> str:
+    """Resolve what a global/CLI shortcut action should do given active recording state."""
+    if action_id == "recording_pause":
+        return "toggle_pause" if is_recording else "noop"
+    if action_id == "recording_stop":
+        return "stop_recording" if is_recording else "noop"
+    if is_recording and action_id in ("video_region", "video_fullscreen", "all_in_one", "quick_capture"):
+        return "toggle_pause"
+    return "start_capture"
+
+
 class SnapLinApplication(Adw.Application):
     def __init__(self, *, forced_backend: Optional[str] = None, start_mode: str = "capture") -> None:
         super().__init__(application_id=APP_ID, flags=Gio.ApplicationFlags.HANDLES_COMMAND_LINE)
@@ -96,6 +107,7 @@ class SnapLinApplication(Adw.Application):
         self._splash_win: Optional[SplashWindow] = None
         self._splash_completed: bool = False
         self._active_recorder: Optional[ScreenVideoRecorder] = None
+        self._active_hud: Optional[RecordingHudWindow] = None
         self._active_rec_tmpdir: Optional[Path] = None
         self._active_pw_session: Optional[dict] = None
         self._saved_capture_pos: Optional[tuple[int, int]] = None
@@ -406,7 +418,23 @@ class SnapLinApplication(Adw.Application):
         self._settings_win = win
         win.present()
 
+    def _dispatch_recording_shortcut(self, action_id: str) -> bool:
+        """Handle recording-aware shortcuts; returns True if handled without starting a capture."""
+        is_rec = self._active_recorder is not None and self._active_hud is not None
+        decision = resolve_recording_shortcut_action(action_id, is_recording=is_rec)
+        if decision == "toggle_pause" and self._active_hud is not None:
+            self._active_hud.toggle_pause()
+            return True
+        if decision == "stop_recording" and self._active_hud is not None:
+            self._active_hud.request_stop()
+            return True
+        if decision == "noop":
+            return True
+        return False
+
     def start_quick_capture(self) -> bool:
+        if self._dispatch_recording_shortcut("quick_capture"):
+            return False
         mode = (
             CaptureMode(self._config.last_mode)
             if self._config.last_mode in ("all_in_one", "image", "video")
@@ -430,6 +458,8 @@ class SnapLinApplication(Adw.Application):
         return False
 
     def start_capture_action(self, action_id: str) -> bool:
+        if self._dispatch_recording_shortcut(action_id):
+            return False
         mode, selection = _ACTION_SPECS.get(action_id, (CaptureMode.ALL_IN_ONE, SelectionMode.REGION))
         ms = self._config.get_mode_settings(mode.value)
         req = CaptureRequest(
@@ -697,10 +727,22 @@ class SnapLinApplication(Adw.Application):
             self._on_capture_error(tr("toast_rec_start_error", error=exc))
             return False
 
+        monitors = []
+        if self._backend is not None:
+            try:
+                monitors = self._backend.list_monitors()
+            except Exception:
+                monitors = []
         hud = RecordingHudWindow(
             on_pause_toggle=lambda p: recorder.pause() if p else recorder.resume(),
             on_stop=self._stop_video_recording,
+            initial_mic_enabled=req.record_mic and recorder.has_audio_track,
+            mic_available=recorder.has_audio_track,
+            on_mic_toggle=lambda enabled: recorder.set_mic_muted(not enabled),
+            monitors=monitors,
+            session_kind=self._session_kind,
         )
+        self._active_hud = hud
         hud.present()
         schedule_restore_window_position(hud, self._saved_capture_pos)
         return False
@@ -709,6 +751,7 @@ class SnapLinApplication(Adw.Application):
         rec_obj = self._active_recorder
         rec_tmpdir = self._active_rec_tmpdir
         self._active_recorder = None
+        self._active_hud = None
         self._active_rec_tmpdir = None
         if rec_obj is None:
             self._cleanup_recording_tmpdir(rec_tmpdir)
@@ -820,6 +863,7 @@ class SnapLinApplication(Adw.Application):
         if self._active_recorder is not None:
             rec_obj = self._active_recorder
             self._active_recorder = None
+            self._active_hud = None
             try:
                 rec_obj.stop(timeout_sec=2.0)
             except Exception:

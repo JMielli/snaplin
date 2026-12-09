@@ -3,7 +3,7 @@
 from __future__ import annotations
 
 import ctypes
-from ctypes import POINTER, byref, c_char_p, c_int, c_long, c_ubyte, c_ulong, c_void_p
+from ctypes import POINTER, byref, c_char_p, c_int, c_long, c_ubyte, c_uint, c_ulong, c_void_p
 from typing import Optional
 
 import gi
@@ -70,6 +70,18 @@ def _load_x11():
     ]
     x11.XTranslateCoordinates.restype = c_int
     x11.XMoveWindow.argtypes = [c_void_p, c_ulong, c_int, c_int]
+    x11.XGetGeometry.argtypes = [
+        c_void_p,
+        c_ulong,
+        POINTER(c_ulong),
+        POINTER(c_int),
+        POINTER(c_int),
+        POINTER(c_uint),
+        POINTER(c_uint),
+        POINTER(c_uint),
+        POINTER(c_uint),
+    ]
+    x11.XGetGeometry.restype = c_int
     x11.XFlush.argtypes = [c_void_p]
     return x11
 
@@ -156,6 +168,91 @@ def move_window(win, x: int, y: int) -> bool:
         return False
     finally:
         x11.XCloseDisplay(dpy)
+
+
+def get_window_geometry(win) -> Optional[tuple[int, int, int, int]]:
+    """Return (x, y, width, height) desktop geometry of win on X11, or None if unavailable."""
+    xid = _get_x11_xid(win)
+    if xid is None:
+        return None
+    x11 = _load_x11()
+    if x11 is None:
+        return None
+    dpy = x11.XOpenDisplay(None)
+    if not dpy:
+        return None
+    try:
+        root = x11.XDefaultRootWindow(dpy)
+        dx = c_int(0)
+        dy = c_int(0)
+        child = c_ulong(0)
+        ok = x11.XTranslateCoordinates(dpy, xid, root, 0, 0, byref(dx), byref(dy), byref(child))
+        if not ok:
+            return None
+        g_root = c_ulong(0)
+        gx = c_int(0)
+        gy = c_int(0)
+        gw = c_uint(0)
+        gh = c_uint(0)
+        gb = c_uint(0)
+        gd = c_uint(0)
+        if not x11.XGetGeometry(
+            dpy, xid, byref(g_root), byref(gx), byref(gy), byref(gw), byref(gh), byref(gb), byref(gd)
+        ):
+            return None
+        left_ext, top_ext = _frame_extents_left_top(x11, dpy, xid)
+        return (int(dx.value) - left_ext, int(dy.value) - top_ext, int(gw.value), int(gh.value))
+    except Exception:
+        return None
+    finally:
+        x11.XCloseDisplay(dpy)
+
+
+def compute_hud_orientation(
+    win_x: int,
+    win_y: int,
+    win_w: int,
+    win_h: int,
+    monitors: list,
+    *,
+    current_orientation: str = "horizontal",
+    edge_margin: int = 24,
+    release_margin: int = 56,
+) -> tuple[str, Optional[str]]:
+    """Determine whether the recording HUD should be 'horizontal' or 'vertical' with edge hysteresis."""
+    if not monitors:
+        return ("horizontal", None)
+
+    cx = win_x + win_w / 2.0
+    cy = win_y + win_h / 2.0
+
+    def _rect_of(mon):
+        return mon.rect if hasattr(mon, "rect") else mon
+
+    target_rect = None
+    best_dist = float("inf")
+    for mon in monitors:
+        r = _rect_of(mon)
+        if r.x <= cx <= r.x + r.width and r.y <= cy <= r.y + r.height:
+            target_rect = r
+            break
+        mx = r.x + r.width / 2.0
+        my = r.y + r.height / 2.0
+        dist = (cx - mx) ** 2 + (cy - my) ** 2
+        if dist < best_dist:
+            best_dist = dist
+            target_rect = r
+
+    if target_rect is None:
+        return ("horizontal", None)
+
+    mx, mw = int(target_rect.x), int(target_rect.width)
+    margin = int(release_margin) if current_orientation == "vertical" else int(edge_margin)
+    if win_x <= mx + margin:
+        return ("vertical", "left")
+    if win_x + win_w >= mx + mw - margin:
+        return ("vertical", "right")
+    return ("horizontal", None)
 
 
 def schedule_restore_window_position(win, pos: Optional[tuple[int, int]]) -> None:
